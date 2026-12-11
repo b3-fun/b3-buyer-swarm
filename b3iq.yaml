@@ -1,0 +1,70 @@
+version: 1
+name: buyer-swarm
+description: 24 live AI customers in 25 isolated Firecracker microVMs stress-test any startup URL or pitch in ~7 seconds with live A/B pitch re-testing on B3IQ.
+
+infer:
+  models:
+    - id: b3os/default
+      kind: chat
+
+sandboxes:
+  - name: buyer
+    template: code-interpreter
+    vcpu: 1
+    memory_mib: 512
+
+services:
+  - name: buyer-swarm
+    description: Buyer Swarm studio UI, live 24-agent SSE stream, Firecracker 1->24 microVM fork orchestrator, Vision scraper, and SQLite history store.
+    build:
+      template: base
+      lockfiles: [package.json, package-lock.json]
+      install: npm ci --omit=dev --no-audit --no-fund
+      egress:
+        mode: allowlist
+        allow: [registry.npmjs.org]
+    command: [node, src/server.ts]
+    env:
+      DATA_DIR: /tmp/buyer-swarm-data
+      B3IQ_MODEL: b3os/default
+      SANDBOX_VCPU: "1"
+      SANDBOX_MEMORY_MIB: "512"
+      INFER_CONCURRENCY: "16"
+      PORT: "8000"
+    ports:
+      - port: 8000
+        access: public
+    readiness:
+      http:
+        port: 8000
+        path: /healthz
+      timeout_s: 120
+    vcpu: 1
+    memory_mib: 512
+    uses:
+      - model/b3os/default
+      - vision
+      - sandbox/buyer
+    grant:
+      spend_cap_usd: 15
+    egress:
+      mode: deny
+    restart: on-failure
+    drain_s: 30
+
+evals:
+  - name: buyer-swarm-smoke
+    description: Verifies 24-persona registry, input URL vs pitch classification, price extraction, A/B lift delta math, and semaphore cap.
+    service: buyer-swarm
+    cases: evals/cases.jsonl
+    call:
+      port: 8000
+      method: POST
+      path: /api/eval
+    scorers:
+      - name: eval-ok
+        field: $.ok
+        equals: true
+      - name: expected-summary
+        field: $.summary
+        contains: $.expected.contains

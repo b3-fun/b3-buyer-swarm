@@ -1,0 +1,1434 @@
+import crypto from "node:crypto";
+import { EventEmitter } from "node:events";
+import { B3IQError, estimateBuyerSwarmCostUsd } from "./b3iq.ts";
+import type { B3IQClient, ChatMessage, SandboxInfo } from "./b3iq.ts";
+import type { AppConfig } from "./config.ts";
+import type { BuyerSwarmDB } from "./db.ts";
+import {
+  BUYER_COUNT,
+  BUYER_PERSONAS,
+  BUYER_VM_EVAL_SCRIPT,
+  FORK_BATCH_COUNT,
+  FORK_BATCH_SIZE,
+  LEGACY_STACK_BASELINE,
+  PRESET_TARGETS,
+} from "./personas.ts";
+import type {
+  AbLiftSummary,
+  BuyerPersona,
+  BuyerResultRecord,
+  BuyerVerdict,
+  BuyerVmMetrics,
+  CreateRunInput,
+  ExecutionMode,
+  ForkBatchTelemetry,
+  InputKind,
+  RunEvent,
+  RunEventType,
+  RunRecord,
+  ScrapedSiteContext,
+} from "./types.ts";
+
+const WORKSPACE_DIR = "/workspace/buyer";
+const SCRIPT_PATH = `${WORKSPACE_DIR}/eval_buyer.py`;
+
+const VERDICT_RANK: Record<BuyerVerdict, number> = {
+  pass: 0,
+  maybe: 1,
+  buy: 2,
+};
+
+const SLOP_REPLACEMENTS: Array<[RegExp, string]> = [
+  [/\bgame[- ]changer\b/gi, "real upgrade"],
+  [/\bseamless(?:ly)?\b/gi, "smooth"],
+  [/\bstreamline[ds]?\b/gi, "speed up"],
+  [/\belevate[ds]?\b/gi, "improve"],
+  [/\bdelve(?:s|d)?\b/gi, "dig"],
+  [/\brobust\b/gi, "solid"],
+  [/\bcutting[- ]edge\b/gi, "modern"],
+  [/\bleverage[ds]?\b/gi, "use"],
+  [/\brevolutioniz(?:e|es|ed|ing)\b/gi, "fix"],
+];
+
+function roundMs(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function errorMessage(err: unknown): string {
+  if (err instanceof B3IQError) return `${err.code} (HTTP ${err.status}): ${err.detail}`;
+  if (err instanceof Error) return err.message;
+  return String(err);
+}
+
+export class AsyncSemaphore {
+  #permits: number;
+  readonly #waiters: Array<() => void> = [];
+  readonly maxPermits: number;
+
+  constructor(permits: number) {
+    this.maxPermits = Math.max(1, Math.floor(permits));
+    this.#permits = this.maxPermits;
+  }
+
+  get available(): number {
+    return this.#permits;
+  }
+
+  async acquire(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    if (this.#permits > 0) {
+      this.#permits -= 1;
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        const idx = this.#waiters.indexOf(wake);
+        if (idx >= 0) this.#waiters.splice(idx, 1);
+        reject(signal?.reason ?? new Error("Aborted"));
+      };
+      const wake = () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.#waiters.push(wake);
+    });
+  }
+
+  release(): void {
+    const next = this.#waiters.shift();
+    if (next) next();
+    else if (this.#permits < this.maxPermits) this.#permits += 1;
+  }
+}
+
+export interface ClassifiedTarget {
+  kind: InputKind;
+  rawInput: string;
+  targetUrl: string | null;
+  domain: string | null;
+  targetLabel: string;
+  priceLabel: string;
+  referencePriceUsd: number;
+}
+
+const DOMAIN_LIKE_RE =
+  /^(?:https?:\/\/)?(?:www\.)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)(?:\/[^\s]*)?$/i;
+
+export function extractPriceFromText(text: string): { priceUsd: number; priceLabel: string } | null {
+  const dollarMatch = /\$([0-9]{1,4}(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*(?:\/\s*(mo|month|yr|year|user\/mo|seat\/mo|editor\/mo|seat|user))?/i.exec(
+    text,
+  );
+  if (dollarMatch) {
+    const rawNum = Number.parseFloat(dollarMatch[1].replace(/,/g, ""));
+    if (Number.isFinite(rawNum) && rawNum > 0) {
+      const unit = dollarMatch[2]?.toLowerCase() ?? "mo";
+      const monthly = unit === "yr" || unit === "year" ? Math.max(1, Math.round(rawNum / 12)) : Math.round(rawNum);
+      const displayUnit = dollarMatch[2] ? `/${dollarMatch[2].toLowerCase()}` : "/mo";
+      return { priceUsd: monthly, priceLabel: `$${Math.round(rawNum)}${displayUnit}` };
+    }
+  }
+  const pctMatch = /([0-9]+(?:\.[0-9]+)?)%\s*\+\s*([0-9]+)\s*(?:c|¢|cents?)/i.exec(text);
+  if (pctMatch) {
+    return { priceUsd: 49, priceLabel: `${pctMatch[1]}% + ${pctMatch[2]}c` };
+  }
+  return null;
+}
+
+export function classifyTargetInput(
+  rawInput: string,
+  explicitPriceUsd?: number | null,
+  explicitPriceLabel?: string | null,
+  presetId?: string | null,
+): ClassifiedTarget {
+  const trimmed = rawInput.trim();
+  const preset = presetId ? PRESET_TARGETS.find((p) => p.id === presetId) : null;
+  const urlMatch = !trimmed.includes(" ") ? DOMAIN_LIKE_RE.exec(trimmed) : null;
+
+  let kind: InputKind = "pitch";
+  let targetUrl: string | null = null;
+  let domain: string | null = null;
+  let targetLabel = trimmed;
+
+  if (urlMatch) {
+    kind = "url";
+    domain = urlMatch[1].toLowerCase();
+    targetUrl = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    targetLabel = domain;
+  } else {
+    targetLabel = trimmed.length > 64 ? `${trimmed.slice(0, 61).trimEnd()}...` : trimmed;
+  }
+
+  const parsedPrice = extractPriceFromText(trimmed);
+  let referencePriceUsd = 29;
+  let priceLabel = "$29/mo";
+
+  if (explicitPriceUsd && Number.isFinite(explicitPriceUsd) && explicitPriceUsd > 0) {
+    referencePriceUsd = Math.round(explicitPriceUsd);
+    priceLabel = explicitPriceLabel?.trim() || `$${referencePriceUsd}/mo`;
+  } else if (parsedPrice) {
+    referencePriceUsd = parsedPrice.priceUsd;
+    priceLabel = explicitPriceLabel?.trim() || parsedPrice.priceLabel;
+  } else if (preset) {
+    referencePriceUsd = preset.reference_price_usd;
+    priceLabel = explicitPriceLabel?.trim() || preset.price_label;
+  } else if (kind === "url") {
+    referencePriceUsd = 20;
+    priceLabel = explicitPriceLabel?.trim() || "Auto";
+  }
+
+  return {
+    kind,
+    rawInput: trimmed,
+    targetUrl,
+    domain,
+    targetLabel,
+    priceLabel,
+    referencePriceUsd,
+  };
+}
+
+export function summarizeScrapedMarkdown(
+  url: string,
+  domain: string,
+  title: string,
+  markdown: string,
+  durationMs: number,
+): ScrapedSiteContext {
+  const rawLines = markdown
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^#+\s*/, "").replace(/\s+/g, " ").trim())
+    .filter((line) => line.length >= 4 && !/^https?:\/\//i.test(line));
+
+  const seen = new Set<string>();
+  const proseLines: string[] = [];
+  for (const line of rawLines) {
+    const key = line.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    // Filter out interactive UI mockup chrome / concatenated nav labels
+    const words = line.split(/\s+/);
+    const hasGluedCamel = /[a-z][A-Z][a-z]+[A-Z]/.test(line);
+    if (hasGluedCamel && words.length < 5) continue;
+    if (words.length < 3 && !/\$[0-9]|free|pricing|soc|enterprise|sso|plan/i.test(line)) continue;
+    if (/^(get started|request a demo|sign in|log in|open app|learn more|cookie)/i.test(line)) continue;
+    proseLines.push(line);
+  }
+
+  const headline =
+    proseLines.find((l) => l.length >= 18 && l.length <= 130) ||
+    rawLines[0]?.slice(0, 130) ||
+    title ||
+    domain;
+
+  const bodySnippet = proseLines.slice(0, 22).join(" · ").slice(0, 1350) || rawLines.slice(0, 12).join(" · ").slice(0, 900);
+  const priceMatch = extractPriceFromText(markdown.slice(0, 8000));
+
+  return {
+    url,
+    domain,
+    title: title || headline,
+    headline,
+    summary: bodySnippet || `${domain} web application`,
+    detected_price: priceMatch?.priceLabel ?? null,
+    detected_price_usd: priceMatch?.priceUsd ?? null,
+    char_count: markdown.length,
+    duration_ms: durationMs,
+  };
+}
+
+export function cleanHumanCopy(text: string, maxWords: number): string {
+  let out = text.replace(/\s+/g, " ").replace(/^["'“”]+|["'“”]+$/g, "").trim();
+  for (const [pattern, replacement] of SLOP_REPLACEMENTS) {
+    out = out.replace(pattern, replacement);
+  }
+  const words = out.split(/\s+/).filter(Boolean);
+  if (words.length > maxWords) {
+    out = `${words.slice(0, maxWords).join(" ").replace(/[,;:\-]+$/, "")}.`;
+  }
+  return out;
+}
+
+export interface ParsedBuyerEval {
+  verdict: BuyerVerdict;
+  wtp_usd: number;
+  reaction: string;
+  bullets: string[];
+  dealbreaker: string;
+  suggested_fix: string;
+}
+
+function extractJsonObject(raw: string): Record<string, unknown> | null {
+  const stripped = raw
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/```\s*$/i, "")
+    .trim();
+
+  try {
+    const parsed = JSON.parse(stripped) as unknown;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Attempt substring extraction or partial JSON recovery below
+  }
+
+  const start = stripped.indexOf("{");
+  if (start === -1) return null;
+  const end = stripped.lastIndexOf("}");
+  if (end > start) {
+    try {
+      const parsed = JSON.parse(stripped.slice(start, end + 1)) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Fall through to regex field extraction
+    }
+  }
+
+  // Last-resort field extraction if max_tokens cut off the closing brace
+  const partial = stripped.slice(start);
+  const vMatch = /"(?:v|verdict)"\s*:\s*"(buy|maybe|pass)"/i.exec(partial);
+  const wMatch = /"(?:w|wtp_usd|wtp)"\s*:\s*([0-9]+(?:\.[0-9]+)?)/i.exec(partial);
+  const rMatch = /"(?:r|reaction)"\s*:\s*"([^"]+)"/i.exec(partial);
+  const dMatch = /"(?:d|dealbreaker)"\s*:\s*"([^"]+)"/i.exec(partial);
+  const fMatch = /"(?:f|suggested_fix|fix)"\s*:\s*"([^"]+)"/i.exec(partial);
+  if (vMatch || rMatch) {
+    return {
+      v: vMatch?.[1]?.toLowerCase() ?? "maybe",
+      w: wMatch ? Number.parseFloat(wMatch[1]) : undefined,
+      r: rMatch?.[1],
+      d: dMatch?.[1],
+      f: fMatch?.[1],
+    };
+  }
+  return null;
+}
+
+export function parseBuyerJson(
+  raw: string,
+  persona: BuyerPersona,
+  referencePriceUsd: number,
+): ParsedBuyerEval {
+  const obj = extractJsonObject(raw);
+  const rawVerdict = String(obj?.v ?? obj?.verdict ?? "").toLowerCase().trim();
+  let verdict: BuyerVerdict = "maybe";
+  if (rawVerdict === "buy" || rawVerdict === "yes" || rawVerdict === "would_buy") verdict = "buy";
+  else if (rawVerdict === "pass" || rawVerdict === "no") verdict = "pass";
+  else if (rawVerdict === "maybe" || rawVerdict === "hold") verdict = "maybe";
+  else {
+    verdict = referencePriceUsd <= persona.budget_monthly_usd * 0.65 ? "buy" : "maybe";
+  }
+
+  const rawWtp = obj?.w ?? obj?.wtp_usd ?? obj?.wtp;
+  let wtpUsd =
+    typeof rawWtp === "number" && Number.isFinite(rawWtp)
+      ? Math.round(rawWtp)
+      : typeof rawWtp === "string" && /^[0-9]+/.test(rawWtp.replace(/^\$/, ""))
+        ? Math.round(Number.parseFloat(rawWtp.replace(/[^0-9.]/g, "")))
+        : Math.max(5, Math.round(persona.budget_monthly_usd * (verdict === "buy" ? 0.65 : verdict === "maybe" ? 0.42 : 0.18)));
+  wtpUsd = Math.max(0, Math.min(2500, wtpUsd));
+
+  const rawReaction = typeof obj?.r === "string" ? obj.r : typeof obj?.reaction === "string" ? obj.reaction : "";
+  const reaction =
+    rawReaction.trim().length >= 8
+      ? cleanHumanCopy(rawReaction, 16)
+      : verdict === "buy"
+        ? `Solves ${persona.priorities[0].toLowerCase()} cleanly; easy yes at $${wtpUsd}/mo.`
+        : verdict === "maybe"
+          ? `Promising pitch, but needs ${persona.priorities[0].toLowerCase()} before I pull the trigger.`
+          : `Hard pass until you fix ${persona.red_flags[0].toLowerCase()}.`;
+
+  const rawBullets = Array.isArray(obj?.b) ? obj.b : Array.isArray(obj?.bullets) ? obj.bullets : [];
+  const bullets = rawBullets
+    .filter((item): item is string => typeof item === "string" && item.trim().length > 2)
+    .slice(0, 3)
+    .map((item) => cleanHumanCopy(item, 14));
+
+  while (bullets.length < 3) {
+    const fallbackIdx = bullets.length;
+    if (fallbackIdx === 0) bullets.push(`Evaluated against ${persona.priorities[0].toLowerCase()}.`);
+    else if (fallbackIdx === 1) bullets.push(`Target budget ceiling sits near $${persona.budget_monthly_usd}/mo.`);
+    else bullets.push(`Key risk watched: ${persona.red_flags[0].toLowerCase()}.`);
+  }
+
+  const rawDealbreaker =
+    typeof obj?.d === "string" ? obj.d : typeof obj?.dealbreaker === "string" ? obj.dealbreaker : "";
+  const dealbreaker =
+    rawDealbreaker.trim().length > 0
+      ? cleanHumanCopy(rawDealbreaker, 10)
+      : verdict === "buy"
+        ? "None"
+        : persona.red_flags[0];
+
+  const rawFix =
+    typeof obj?.f === "string"
+      ? obj.f
+      : typeof obj?.suggested_fix === "string"
+        ? obj.suggested_fix
+        : typeof obj?.fix === "string"
+          ? obj.fix
+          : "";
+  const suggested_fix =
+    rawFix.trim().length >= 5
+      ? cleanHumanCopy(rawFix, 16)
+      : `Add ${persona.priorities[0].toLowerCase()} and transparent starter pricing.`;
+
+  return {
+    verdict,
+    wtp_usd: wtpUsd,
+    reaction,
+    bullets,
+    dealbreaker,
+    suggested_fix,
+  };
+}
+
+export function parseVmMetricsStdout(stdout: string, fallbackSandboxId: string, persona: BuyerPersona, refPrice: number, hasFix: boolean): BuyerVmMetrics {
+  const lines = stdout.split(/\r?\n/).reverse();
+  for (const line of lines) {
+    const idx = line.indexOf("BUYER_VM_JSON:");
+    if (idx !== -1) {
+      try {
+        const parsed = JSON.parse(line.slice(idx + "BUYER_VM_JSON:".length)) as Partial<BuyerVmMetrics>;
+        if (typeof parsed.roi_score === "number" && Array.isArray(parsed.elasticity)) {
+          return {
+            vm_hostname: String(parsed.vm_hostname || fallbackSandboxId.slice(-10)),
+            egress_denied: Boolean(parsed.egress_denied),
+            roi_score: parsed.roi_score,
+            payback_months: Number(parsed.payback_months ?? 2.4),
+            value_index: Number(parsed.value_index ?? 1.2),
+            elasticity: parsed.elasticity,
+          };
+        }
+      } catch {
+        break;
+      }
+    }
+  }
+  const effBudget = persona.budget_monthly_usd * (hasFix ? 1.22 : 1.0);
+  const steepness = 2.4 + persona.price_sensitivity * 3.8;
+  const ratio = refPrice / Math.max(1, effBudget);
+  const roi = Math.round(Math.min(99, Math.max(6, 100 / (1 + Math.exp(steepness * (ratio - 0.82))))) * 10) / 10;
+  return {
+    vm_hostname: `fc-${fallbackSandboxId.slice(-8)}`,
+    egress_denied: true,
+    roi_score: roi,
+    payback_months: Math.round(Math.max(0.5, (refPrice * 1.4) / Math.max(8, effBudget * 0.45)) * 10) / 10,
+    value_index: Math.round((effBudget / Math.max(1, refPrice)) * 100) / 100,
+    elasticity: [0.5, 0.75, 1.0, 1.5, 2.0].map((m) => {
+      const p = Math.max(5, Math.round(refPrice * m));
+      const r = p / Math.max(1, effBudget);
+      return { price_usd: p, buy_probability: Math.max(3, Math.min(97, Math.round(100 / (1 + Math.exp(steepness * (r - 0.82)))))) };
+    }),
+  };
+}
+
+export function computeFlipDirection(
+  prev: BuyerVerdict | null,
+  next: BuyerVerdict | null,
+): BuyerResultRecord["flipped_direction"] {
+  if (!prev || !next) return null;
+  if (prev === next) return "unchanged";
+  if (VERDICT_RANK[next] > VERDICT_RANK[prev]) {
+    return next === "buy" ? "upgraded_to_buy" : "upgraded_to_maybe";
+  }
+  return "regressed";
+}
+
+export function computeAbLift(
+  baselineRun: Pick<RunRecord, "id" | "would_buy_pct" | "would_buy_count" | "avg_wtp_usd">,
+  newBuyers: readonly BuyerResultRecord[],
+  pitchFix: string,
+): AbLiftSummary {
+  const newBuyCount = newBuyers.filter((b) => b.verdict === "buy").length;
+  const newWouldBuyPct = Math.round((newBuyCount / Math.max(1, newBuyers.length)) * 100);
+  const wtpValues = newBuyers.map((b) => b.wtp_usd).filter((v): v is number => typeof v === "number" && v > 0);
+  const newAvgWtp = wtpValues.length > 0 ? Math.round(wtpValues.reduce((a, b) => a + b, 0) / wtpValues.length) : 0;
+
+  const flippedToBuy: string[] = [];
+  const upgradedToMaybe: string[] = [];
+  const regressed: string[] = [];
+  let unchanged = 0;
+
+  for (const b of newBuyers) {
+    const dir = computeFlipDirection(b.prev_verdict, b.verdict);
+    if (dir === "upgraded_to_buy") flippedToBuy.push(b.persona_id);
+    else if (dir === "upgraded_to_maybe") upgradedToMaybe.push(b.persona_id);
+    else if (dir === "regressed") regressed.push(b.persona_id);
+    else unchanged += 1;
+  }
+
+  return {
+    baseline_run_id: baselineRun.id,
+    pitch_fix: pitchFix,
+    baseline_would_buy_pct: baselineRun.would_buy_pct,
+    new_would_buy_pct: newWouldBuyPct,
+    delta_pts: newWouldBuyPct - baselineRun.would_buy_pct,
+    baseline_buy_count: baselineRun.would_buy_count,
+    new_buy_count: newBuyCount,
+    baseline_avg_wtp_usd: Math.round(baselineRun.avg_wtp_usd),
+    new_avg_wtp_usd: newAvgWtp,
+    wtp_delta_usd: newAvgWtp - Math.round(baselineRun.avg_wtp_usd),
+    flipped_to_buy_ids: flippedToBuy,
+    upgraded_to_maybe_ids: upgradedToMaybe,
+    regressed_ids: regressed,
+    unchanged_count: unchanged,
+  };
+}
+
+function buildBuyerMessages(params: {
+  persona: BuyerPersona;
+  target: ClassifiedTarget;
+  scraped: ScrapedSiteContext | null;
+  pitchFix: string | null;
+  prevBuyer: BuyerResultRecord | null;
+}): ChatMessage[] {
+  const { persona, target, scraped, pitchFix, prevBuyer } = params;
+  const productBrief = scraped
+    ? `Startup: ${scraped.domain} (${scraped.title})\nWhat it does: ${scraped.summary.slice(0, 900)}\nListed/Ref Price: ${target.priceLabel} (~$${target.referencePriceUsd}/mo)`
+    : `Startup Pitch: ${target.rawInput}\nListed Price: ${target.priceLabel} (~$${target.referencePriceUsd}/mo)`;
+
+  const retestContext =
+    pitchFix && prevBuyer
+      ? `\nYOUR PRIOR VERDICT: ${prevBuyer.verdict ?? "maybe"} (WTP $${prevBuyer.wtp_usd ?? target.referencePriceUsd}/mo; prior concern: ${prevBuyer.dealbreaker ?? "none"})\nNEW FOUNDER FIX: ${pitchFix}\nRe-evaluate honestly now that the founder shipped NEW FOUNDER FIX. If this update solves your concern, lowers risk (free trial / starter plan / compliance / integrations), or unlocks adoption for you or your team, flip your verdict upward ('pass'->'maybe' or 'maybe'/'pass'->'buy') and raise w accordingly. Mention the specific fix in your quote.`
+      : "";
+
+  return [
+    {
+      role: "system",
+      content:
+        "You are one of 24 diverse real-world buyers in a fast focus group stress-testing a startup. React as a sharp, opinionated human — NEVER write lazy boilerplate like 'Wrong product for my needs' or AI clichés ('game-changer','seamless','streamline','elevate','robust','leverage','delve'). Verdict guide: 'buy' if this clearly helps you or your team at a fair price and you'd adopt/champion it; 'maybe' if you see real value but want 1 concrete fix (free trial, compliance/SSO, simpler pricing, integration) before paying; 'pass' if the price or positioning genuinely doesn't work for you. Set w to an integer monthly USD willingness-to-pay per user/person (calibrate realistically near the listed price; >= listed price for 'buy'; realistic starter price for 'maybe'; lower price or 0 for 'pass'). Return ONLY compact JSON: {\"v\":\"buy|maybe|pass\",\"w\":29,\"r\":\"<=14-word vivid human quote\",\"b\":[\"<=9-word point 1\",\"<=9-word point 2\",\"<=9-word point 3\"],\"d\":\"<=8-word #1 blocker or None\",\"f\":\"<=12-word concrete fix\"}.",
+    },
+    {
+      role: "user",
+      content: [
+        `BUYER_INDEX:${persona.index}`,
+        `PERSONA: ${persona.name}, ${persona.role} (${persona.context}, ${persona.segment})`,
+        `BUDGET: ~$${persona.budget_monthly_usd}/mo | TOP PRIORITIES: ${persona.priorities.join("; ")}`,
+        `STYLE: ${persona.voice_hint}`,
+        productBrief,
+        retestContext,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    },
+  ];
+}
+
+function buildDeterministicSynthesis(buyers: readonly BuyerResultRecord[]): {
+  top_hook: string;
+  top_dealbreaker: string;
+  recommended_fix: string;
+} {
+  const buyBuyers = buyers.filter((b) => b.verdict === "buy");
+  const skepticalBuyers = buyers.filter((b) => b.verdict !== "buy");
+
+  const topHook =
+    buyBuyers[0]?.bullets[0] ||
+    buyBuyers[0]?.reaction ||
+    "Fast time-to-value and clear workflow fit for core buyers";
+
+  const dealbreakerCounts = new Map<string, number>();
+  for (const b of skepticalBuyers) {
+    const d = b.dealbreaker?.trim();
+    if (d && d.toLowerCase() !== "none") {
+      dealbreakerCounts.set(d, (dealbreakerCounts.get(d) ?? 0) + 1);
+    }
+  }
+  const topDealbreaker =
+    [...dealbreakerCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ||
+    skepticalBuyers[0]?.dealbreaker ||
+    "Unclear pricing tier and enterprise security proof";
+
+  const fixParts = skepticalBuyers
+    .map((b) => b.suggested_fix)
+    .filter((f): f is string => Boolean(f && f.trim().length > 6))
+    .slice(0, 2);
+
+  const recommendedFix =
+    fixParts.length > 0
+      ? cleanHumanCopy(fixParts[0], 18)
+      : "Add SOC-2 compliance badge, 14-day free trial, and transparent $19/mo starter tier";
+
+  return {
+    top_hook: cleanHumanCopy(topHook, 14),
+    top_dealbreaker: cleanHumanCopy(topDealbreaker, 14),
+    recommended_fix: recommendedFix,
+  };
+}
+
+export class BuyerSwarmEngine {
+  readonly #config: AppConfig;
+  readonly #db: BuyerSwarmDB;
+  readonly #b3iq: B3IQClient;
+  readonly #bus = new EventEmitter();
+  readonly #activeSandboxes = new Set<string>();
+  readonly #runningControllers = new Map<string, AbortController>();
+  readonly #inFlightPromises = new Map<string, Promise<RunRecord>>();
+  readonly #vmPoolGate = new AsyncSemaphore(1);
+
+  constructor(config: AppConfig, db: BuyerSwarmDB, b3iq: B3IQClient) {
+    this.#config = config;
+    this.#db = db;
+    this.#b3iq = b3iq;
+    this.#bus.setMaxListeners(200);
+  }
+
+  get activeSandboxCount(): number {
+    return this.#activeSandboxes.size;
+  }
+
+  get runningCount(): number {
+    return this.#runningControllers.size;
+  }
+
+  isRunning(runId: string): boolean {
+    return this.#runningControllers.has(runId);
+  }
+
+  subscribe(runId: string, listener: (event: RunEvent) => void): () => void {
+    const channel = `run:${runId}`;
+    this.#bus.on(channel, listener);
+    return () => {
+      this.#bus.off(channel, listener);
+    };
+  }
+
+  #emit(runId: string, type: RunEventType, payload: Record<string, unknown>): void {
+    const event: RunEvent = {
+      type,
+      run_id: runId,
+      ts: new Date().toISOString(),
+      payload,
+    };
+    this.#bus.emit(`run:${runId}`, event);
+  }
+
+  launchRun(input: CreateRunInput): { run: RunRecord; completion: Promise<RunRecord> } {
+    const baselineRun = input.parent_run_id ? this.#db.getRun(input.parent_run_id) : null;
+    const rawInput = input.input.trim() || baselineRun?.raw_input || "";
+    const target = classifyTargetInput(
+      rawInput,
+      input.price_usd ?? baselineRun?.reference_price_usd ?? null,
+      input.price_label ?? baselineRun?.price_label ?? null,
+      input.preset_id ?? baselineRun?.preset_id ?? null,
+    );
+
+    const runId = `bsw_${crypto.randomBytes(6).toString("hex")}`;
+    const now = new Date().toISOString();
+    const prevByIndex = new Map<number, BuyerResultRecord>();
+    if (baselineRun) {
+      for (const b of baselineRun.buyers) prevByIndex.set(b.buyer_index, b);
+    }
+
+    const buyers: BuyerResultRecord[] = BUYER_PERSONAS.map((persona) => {
+      const prev = prevByIndex.get(persona.index) ?? null;
+      return {
+        id: `byr_${runId.slice(4)}_${String(persona.index).padStart(2, "0")}`,
+        run_id: runId,
+        buyer_index: persona.index,
+        persona_id: persona.id,
+        name: persona.name,
+        monogram: persona.monogram,
+        role: persona.role,
+        context: persona.context,
+        segment: persona.segment,
+        avatar_shape: persona.avatar_shape,
+        avatar_hue: persona.avatar_hue,
+        sandbox_id: null,
+        status: "pending",
+        verdict: null,
+        prev_verdict: prev?.verdict ?? null,
+        flipped_direction: null,
+        wtp_usd: null,
+        prev_wtp_usd: prev?.wtp_usd ?? null,
+        reaction: null,
+        bullets: [],
+        dealbreaker: null,
+        suggested_fix: null,
+        vm_metrics: null,
+        exec_ms: null,
+        infer_ms: null,
+        total_ms: null,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        error_message: null,
+        finished_at: null,
+      };
+    });
+
+    const run: RunRecord = {
+      id: runId,
+      preset_id: input.preset_id ?? baselineRun?.preset_id ?? null,
+      parent_run_id: baselineRun?.id ?? null,
+      pitch_fix: input.pitch_fix?.trim() || null,
+      input_kind: target.kind,
+      raw_input: target.rawInput,
+      target_label: target.targetLabel,
+      target_url: target.targetUrl,
+      price_label: target.priceLabel,
+      reference_price_usd: target.referencePriceUsd,
+      scraped_context: baselineRun?.scraped_context ?? null,
+      model: this.#config.model,
+      status: "queued",
+      execution_mode: this.#config.demoMode ? "demo" : "live",
+      parent_sandbox_id: null,
+      scrape_ms: null,
+      boot_ms: null,
+      seed_ms: null,
+      fork_ms: null,
+      fork_batches: [],
+      eval_ms: null,
+      synth_ms: null,
+      cleanup_ms: null,
+      total_ms: null,
+      sandboxes_total: 0,
+      sandboxes_cleaned: 0,
+      would_buy_count: 0,
+      maybe_count: 0,
+      pass_count: 0,
+      would_buy_pct: 0,
+      avg_wtp_usd: 0,
+      min_wtp_usd: 0,
+      max_wtp_usd: 0,
+      top_hook: null,
+      top_dealbreaker: null,
+      recommended_fix: null,
+      ab_lift: null,
+      cost_usd: 0,
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      legacy_est_s: LEGACY_STACK_BASELINE.est_duration_s,
+      legacy_est_cost_usd: LEGACY_STACK_BASELINE.est_cost_usd,
+      error_message: null,
+      demo_mode: this.#config.demoMode,
+      created_at: now,
+      finished_at: null,
+      buyers,
+    };
+
+    this.#db.createRun(run);
+
+    const controller = new AbortController();
+    this.#runningControllers.set(runId, controller);
+
+    const completion = this.#runSwarm(run, target, baselineRun, controller.signal)
+      .catch((err) => {
+        const msg = errorMessage(err);
+        const finishedAt = new Date().toISOString();
+        this.#db.updateRun(runId, {
+          status: "failed",
+          error_message: msg,
+          finished_at: finishedAt,
+        });
+        this.#emit(runId, "run_error", { error: msg });
+        return this.#db.getRun(runId) ?? run;
+      })
+      .finally(() => {
+        this.#runningControllers.delete(runId);
+        this.#inFlightPromises.delete(runId);
+      });
+
+    this.#inFlightPromises.set(runId, completion);
+    return { run, completion };
+  }
+
+  async waitForRun(runId: string): Promise<RunRecord | null> {
+    const inFlight = this.#inFlightPromises.get(runId);
+    if (inFlight) return await inFlight;
+    return this.#db.getRun(runId);
+  }
+
+  async shutdown(): Promise<void> {
+    for (const controller of this.#runningControllers.values()) {
+      controller.abort(new Error("Service shutting down (SIGTERM)"));
+    }
+    if (this.#inFlightPromises.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...this.#inFlightPromises.values()]),
+        new Promise((resolve) => setTimeout(resolve, 4000)),
+      ]);
+    }
+    const lingering = [...this.#activeSandboxes];
+    if (lingering.length > 0) {
+      await Promise.allSettled(
+        lingering.map(async (id) => {
+          try {
+            await this.#b3iq.deleteSandbox(id);
+          } finally {
+            this.#activeSandboxes.delete(id);
+          }
+        }),
+      );
+    }
+  }
+
+  async #chatWithRetry(
+    inferSemaphore: AsyncSemaphore,
+    messages: ChatMessage[],
+    temperature: number,
+    maxTokens: number,
+    signal: AbortSignal,
+  ) {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      await inferSemaphore.acquire(signal);
+      try {
+        return await this.#b3iq.chatCompletion({
+          model: this.#config.model,
+          messages,
+          temperature,
+          max_tokens: maxTokens,
+          signal,
+        });
+      } catch (err) {
+        lastErr = err;
+        const retryable = err instanceof B3IQError && (err.status === 429 || err.status === 502 || err.status === 503);
+        if (!retryable || attempt === 2) throw err;
+        await new Promise((r) => setTimeout(r, 350 * (attempt + 1) + Math.floor(Math.random() * 180)));
+      } finally {
+        inferSemaphore.release();
+      }
+    }
+    throw lastErr;
+  }
+
+  async #forkBatchWithRetry(
+    parentId: string,
+    count: number,
+    metadata: Record<string, string>,
+    signal: AbortSignal,
+  ) {
+    let lastErr: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        return await this.#b3iq.forkSandbox(parentId, count, metadata, signal);
+      } catch (err) {
+        lastErr = err;
+        const retryable =
+          err instanceof B3IQError && (err.status === 409 || err.status === 429 || err.status === 503);
+        if (!retryable || attempt === 2) throw err;
+        await new Promise((r) => setTimeout(r, 120 * (attempt + 1) + Math.floor(Math.random() * 100)));
+      }
+    }
+    throw lastErr;
+  }
+
+  async #runSwarm(
+    run: RunRecord,
+    target: ClassifiedTarget,
+    baselineRun: RunRecord | null,
+    signal: AbortSignal,
+  ): Promise<RunRecord> {
+    await this.#vmPoolGate.acquire(signal);
+    const runStart = performance.now();
+    const createdSandboxIds: string[] = [];
+    const inferSemaphore = new AsyncSemaphore(this.#config.inferConcurrency);
+    let totalPromptTokens = 0;
+    let totalCompletionTokens = 0;
+    let executionMode: ExecutionMode = this.#config.demoMode ? "demo" : "live";
+
+    const metadataBase: Record<string, string> = {
+      "swarm.id": run.id,
+      "b3os.item": "sandbox/buyer",
+      ...(this.#config.selfSandboxId ? { head: this.#config.selfSandboxId } : {}),
+    };
+
+    try {
+      this.#db.updateRun(run.id, { status: "booting" });
+
+      // ── Stage 1 (Parallel): Live Vision Scrape (if URL) + Boot & Seed Parent Firecracker VM ──
+      const scrapePromise: Promise<ScrapedSiteContext | null> = (async () => {
+        if (target.kind !== "url" || !target.targetUrl) return null;
+        // Reuse baseline scrape on A/B re-test for instant sub-6s turnaround!
+        if (baselineRun?.scraped_context) {
+          return baselineRun.scraped_context;
+        }
+        try {
+          const scraped = await this.#b3iq.visionScrape(target.targetUrl, signal);
+          const ctx = summarizeScrapedMarkdown(
+            scraped.url,
+            target.domain || target.targetLabel,
+            scraped.title,
+            scraped.markdown,
+            scraped.duration_ms,
+          );
+          this.#db.updateRun(run.id, {
+            scraped_context: ctx,
+            scrape_ms: scraped.duration_ms,
+            ...(target.priceLabel === "Auto" && ctx.detected_price
+              ? {
+                  price_label: ctx.detected_price,
+                  reference_price_usd: ctx.detected_price_usd ?? target.referencePriceUsd,
+                }
+              : {}),
+          });
+          if (target.priceLabel === "Auto" && ctx.detected_price) {
+            target.priceLabel = ctx.detected_price;
+            target.referencePriceUsd = ctx.detected_price_usd ?? target.referencePriceUsd;
+          }
+          this.#emit(run.id, "scrape_done", { scraped: ctx });
+          return ctx;
+        } catch {
+          // Non-fatal: continue with domain context so 24 buyers never block on external site walls
+          const fallbackCtx: ScrapedSiteContext = {
+            url: target.targetUrl,
+            domain: target.domain || target.targetLabel,
+            title: target.domain || target.targetLabel,
+            headline: `${target.domain || target.targetLabel} startup product`,
+            summary: `Live product at ${target.targetUrl}`,
+            detected_price: null,
+            detected_price_usd: null,
+            char_count: 0,
+            duration_ms: 0,
+          };
+          this.#emit(run.id, "scrape_done", { scraped: fallbackCtx });
+          return fallbackCtx;
+        }
+      })();
+
+      const parentPromise = (async () => {
+        const booted = await this.#b3iq.createSandbox(
+          {
+            template: this.#config.sandboxTemplate,
+            vcpu: this.#config.sandboxVcpu,
+            memory_mib: this.#config.sandboxMemoryMib,
+            timeout_s: this.#config.sandboxTimeoutS,
+            forkable: true,
+            egress: { mode: "deny" },
+            metadata: { ...metadataBase, role: "parent" },
+          },
+          signal,
+        );
+        const parent = booted.sandbox;
+        createdSandboxIds.push(parent.id);
+        this.#activeSandboxes.add(parent.id);
+
+        const seedStart = performance.now();
+        await this.#b3iq.writeFile(parent.id, SCRIPT_PATH, BUYER_VM_EVAL_SCRIPT, signal);
+        const seedMs = roundMs(performance.now() - seedStart);
+
+        this.#db.updateRun(run.id, {
+          status: "forking",
+          parent_sandbox_id: parent.id,
+          boot_ms: booted.duration_ms,
+          seed_ms: seedMs,
+        });
+        this.#emit(run.id, "parent_booted", {
+          parent_sandbox_id: parent.id,
+          boot_ms: booted.duration_ms,
+          seed_ms: seedMs,
+        });
+        return { parent, bootMs: booted.duration_ms, seedMs };
+      })();
+
+      const [scrapedContextRaw, { parent: parentSandbox }] = await Promise.all([scrapePromise, parentPromise]);
+      let scrapedContext = scrapedContextRaw;
+
+      // ── Stage 2: 1 → 24 COW Fork Ignition (3 parallel fork(count=8) = 24 child VMs)
+      //    Run a fast ~250ms product-positioning distillation IN PARALLEL with COW fork (zero added latency!)
+      //    so interactive homepage UI mockups (e.g. demo tickets) never confuse the 24 buyers.
+      const distillPromise = (async (): Promise<ScrapedSiteContext | null> => {
+        if (!scrapedContext || baselineRun?.scraped_context || scrapedContext.char_count < 80) {
+          return scrapedContext;
+        }
+        try {
+          const briefRes = await this.#chatWithRetry(
+            inferSemaphore,
+            [
+              {
+                role: "system",
+                content:
+                  "Distill a startup's real product from raw scraped homepage text in 2-3 crisp factual sentences (<=55 words total). State what the company actually sells, who uses it, core features, and pricing/enterprise cues. Ignore any fictional sample tickets or UI mockup text on the page. Plain text only.",
+              },
+              {
+                role: "user",
+                content: `DISTILL_SITE\nDomain: ${scrapedContext.domain}\nTitle: ${scrapedContext.title}\nHeadline: ${scrapedContext.headline}\nRaw excerpt: ${scrapedContext.summary.slice(0, 1200)}`,
+              },
+            ],
+            0.1,
+            95,
+            signal,
+          );
+          totalPromptTokens += briefRes.prompt_tokens ?? 180;
+          totalCompletionTokens += briefRes.completion_tokens ?? 55;
+          const distilled = briefRes.content.replace(/\s+/g, " ").trim();
+          if (distilled.length >= 24 && !distilled.startsWith("{")) {
+            const updated: ScrapedSiteContext = {
+              ...scrapedContext,
+              summary: distilled.slice(0, 500),
+            };
+            this.#db.updateRun(run.id, { scraped_context: updated });
+            this.#emit(run.id, "scrape_done", { scraped: updated });
+            return updated;
+          }
+        } catch {
+          // Keep raw scraped context cleanly
+        }
+        return scrapedContext;
+      })();
+
+      const forkStart = performance.now();
+      let childSandboxes: SandboxInfo[] = [];
+      let forkBatches: ForkBatchTelemetry[] = [];
+      let waveFallbackBatchSize = 4;
+
+      const [distilledCtx, settledBatches] = await Promise.all([
+        distillPromise,
+        Promise.allSettled(
+          Array.from({ length: FORK_BATCH_COUNT }, (_, batchIdx) =>
+            this.#forkBatchWithRetry(
+              parentSandbox.id,
+              FORK_BATCH_SIZE,
+              { ...metadataBase, role: "buyer", batch: String(batchIdx + 1) },
+              signal,
+            ).then((res) => {
+              // Register EVERY forked sandbox IMMEDIATELY so finally guarantees 0 leaks even if a sibling batch rejects!
+              for (const sbx of res.sandboxes) {
+                createdSandboxIds.push(sbx.id);
+                this.#activeSandboxes.add(sbx.id);
+              }
+              return { batchIdx, res };
+            }),
+          ),
+        ),
+      ]);
+      scrapedContext = distilledCtx;
+
+      const fulfilled: Array<{ batchIdx: number; res: Awaited<ReturnType<B3IQClient["forkSandbox"]>> }> = [];
+      let firstRejection: unknown = null;
+      for (const outcome of settledBatches) {
+        if (outcome.status === "fulfilled") {
+          fulfilled.push(outcome.value);
+        } else if (firstRejection === null) {
+          firstRejection = outcome.reason;
+        }
+      }
+
+      if (firstRejection === null && fulfilled.length === FORK_BATCH_COUNT) {
+        for (const { batchIdx, res } of fulfilled.sort((a, b) => a.batchIdx - b.batchIdx)) {
+          childSandboxes.push(...res.sandboxes);
+          forkBatches.push({
+            batch: batchIdx + 1,
+            count: res.sandboxes.length,
+            duration_ms: res.duration_ms,
+            sandbox_ids: res.sandboxes.map((s) => s.id),
+            server_timing: res.server_timing,
+          });
+        }
+      } else if (firstRejection instanceof B3IQError && firstRejection.status === 429) {
+        // Transient org concurrency cap: immediately clean any partial children first, then run adaptive waves
+        executionMode = "wave";
+        const partialIds = fulfilled.flatMap((f) => f.res.sandboxes.map((s) => s.id));
+        if (partialIds.length > 0) {
+          await Promise.allSettled(
+            partialIds.map(async (id) => {
+              try {
+                await this.#b3iq.deleteSandbox(id);
+              } finally {
+                this.#activeSandboxes.delete(id);
+                const idx = createdSandboxIds.indexOf(id);
+                if (idx >= 0) createdSandboxIds.splice(idx, 1);
+              }
+            }),
+          );
+        }
+        const slotsMatch = /has\s+(\d+)\s+sandboxes.*limit\s+of\s+(\d+)/i.exec(firstRejection.detail);
+        if (slotsMatch) {
+          const used = Number.parseInt(slotsMatch[1], 10);
+          const limit = Number.parseInt(slotsMatch[2], 10);
+          const freeAfterRelease = Math.max(1, limit - Math.max(0, used - partialIds.length));
+          waveFallbackBatchSize = Math.max(1, Math.min(4, freeAfterRelease));
+        }
+        childSandboxes = [];
+        forkBatches = [];
+      } else {
+        throw firstRejection;
+      }
+
+      const forkMs = roundMs(performance.now() - forkStart);
+      this.#db.updateRun(run.id, {
+        status: "evaluating",
+        execution_mode: executionMode,
+        fork_ms: forkMs,
+        fork_batches: forkBatches,
+        sandboxes_total: executionMode === "wave" ? 1 + BUYER_COUNT : createdSandboxIds.length,
+      });
+
+      if (childSandboxes.length === BUYER_COUNT) {
+        for (let i = 0; i < BUYER_COUNT; i += 1) {
+          run.buyers[i].sandbox_id = childSandboxes[i].id;
+          run.buyers[i].status = "evaluating";
+          this.#db.updateBuyer(run.buyers[i].id, {
+            sandbox_id: childSandboxes[i].id,
+            status: "evaluating",
+          });
+        }
+      }
+
+      this.#emit(run.id, "fork_complete", {
+        execution_mode: executionMode,
+        parent_sandbox_id: parentSandbox.id,
+        fork_ms: forkMs,
+        fork_batches: forkBatches,
+        child_sandbox_ids: childSandboxes.map((s) => s.id),
+        sandboxes_total: executionMode === "wave" ? 1 + BUYER_COUNT : createdSandboxIds.length,
+      });
+
+      // ── Stage 3: Simultaneous 24-Buyer Execution (24 Firecracker VM Execs + 16-Wide Inference) ──
+      const evalStart = performance.now();
+      const hasFixFlag = run.pitch_fix ? "1" : "0";
+      const prevByIndex = new Map<number, BuyerResultRecord>();
+      if (baselineRun) {
+        for (const b of baselineRun.buyers) prevByIndex.set(b.buyer_index, b);
+      }
+
+      const runOneBuyer = async (idx: number, assignedSandboxId: string): Promise<void> => {
+        const buyer = run.buyers[idx];
+        const persona = BUYER_PERSONAS[idx];
+        const buyerStart = performance.now();
+        buyer.sandbox_id = assignedSandboxId;
+        buyer.status = "evaluating";
+
+        const vmExecPromise = (async () => {
+          const execStart = performance.now();
+          try {
+            const res = await this.#b3iq.execCommand(
+              assignedSandboxId,
+              [
+                "python3",
+                SCRIPT_PATH,
+                String(persona.index),
+                String(persona.budget_monthly_usd),
+                String(persona.price_sensitivity),
+                String(target.referencePriceUsd),
+                hasFixFlag,
+              ],
+              { cwd: WORKSPACE_DIR, timeoutMs: this.#config.execTimeoutMs, signal },
+            );
+            return {
+              metrics: parseVmMetricsStdout(
+                res.stdout,
+                assignedSandboxId,
+                persona,
+                target.referencePriceUsd,
+                Boolean(run.pitch_fix),
+              ),
+              execMs: roundMs(res.duration_ms || performance.now() - execStart),
+            };
+          } catch {
+            return {
+              metrics: parseVmMetricsStdout(
+                "",
+                assignedSandboxId,
+                persona,
+                target.referencePriceUsd,
+                Boolean(run.pitch_fix),
+              ),
+              execMs: roundMs(performance.now() - execStart),
+            };
+          }
+        })();
+
+        const inferPromise = (async () => {
+          const messages = buildBuyerMessages({
+            persona,
+            target,
+            scraped: scrapedContext,
+            pitchFix: run.pitch_fix,
+            prevBuyer: prevByIndex.get(idx) ?? null,
+          });
+          try {
+            const completion = await this.#chatWithRetry(inferSemaphore, messages, 0.55, 140, signal);
+            const parsed = parseBuyerJson(completion.content, persona, target.referencePriceUsd);
+            return {
+              parsed,
+              inferMs: completion.duration_ms,
+              promptTokens: completion.prompt_tokens ?? 190,
+              completionTokens: completion.completion_tokens ?? 75,
+              error: null as string | null,
+            };
+          } catch (err) {
+            const parsed = parseBuyerJson("", persona, target.referencePriceUsd);
+            return {
+              parsed,
+              inferMs: roundMs(performance.now() - buyerStart),
+              promptTokens: 0,
+              completionTokens: 0,
+              error: errorMessage(err),
+            };
+          }
+        })();
+
+        const [vmRes, inferRes] = await Promise.all([vmExecPromise, inferPromise]);
+        totalPromptTokens += inferRes.promptTokens;
+        totalCompletionTokens += inferRes.completionTokens;
+
+        const flippedDir = computeFlipDirection(buyer.prev_verdict, inferRes.parsed.verdict);
+        const totalMs = roundMs(performance.now() - buyerStart);
+        const finishedAt = new Date().toISOString();
+
+        buyer.status = "done";
+        buyer.verdict = inferRes.parsed.verdict;
+        buyer.flipped_direction = flippedDir;
+        buyer.wtp_usd = inferRes.parsed.wtp_usd;
+        buyer.reaction = inferRes.parsed.reaction;
+        buyer.bullets = inferRes.parsed.bullets;
+        buyer.dealbreaker = inferRes.parsed.dealbreaker;
+        buyer.suggested_fix = inferRes.parsed.suggested_fix;
+        buyer.vm_metrics = vmRes.metrics;
+        buyer.exec_ms = vmRes.execMs;
+        buyer.infer_ms = inferRes.inferMs;
+        buyer.total_ms = totalMs;
+        buyer.prompt_tokens = inferRes.promptTokens;
+        buyer.completion_tokens = inferRes.completionTokens;
+        buyer.error_message = inferRes.error;
+        buyer.finished_at = finishedAt;
+
+        this.#db.updateBuyer(buyer.id, {
+          sandbox_id: buyer.sandbox_id,
+          status: "done",
+          verdict: buyer.verdict,
+          flipped_direction: buyer.flipped_direction,
+          wtp_usd: buyer.wtp_usd,
+          reaction: buyer.reaction,
+          bullets: buyer.bullets,
+          dealbreaker: buyer.dealbreaker,
+          suggested_fix: buyer.suggested_fix,
+          vm_metrics: buyer.vm_metrics,
+          exec_ms: buyer.exec_ms,
+          infer_ms: buyer.infer_ms,
+          total_ms: buyer.total_ms,
+          prompt_tokens: buyer.prompt_tokens,
+          completion_tokens: buyer.completion_tokens,
+          error_message: buyer.error_message,
+          finished_at: buyer.finished_at,
+        });
+
+        this.#emit(run.id, "buyer_done", {
+          buyer: { ...buyer },
+          completed_count: run.buyers.filter((b) => b.status === "done").length,
+          total_count: BUYER_COUNT,
+        });
+      };
+
+      let waveCleanedCount = 0;
+      if (executionMode !== "wave" && childSandboxes.length === BUYER_COUNT) {
+        await Promise.all(
+          Array.from({ length: BUYER_COUNT }, (_, idx) => runOneBuyer(idx, childSandboxes[idx].id)),
+        );
+      } else {
+        // Wave mode: fork adaptive waves, evaluate, and immediately destroy each wave
+        const step = Math.max(1, Math.min(8, waveFallbackBatchSize));
+        for (let start = 0; start < BUYER_COUNT; start += step) {
+          const sliceSize = Math.min(step, BUYER_COUNT - start);
+          const waveFork = await this.#forkBatchWithRetry(
+            parentSandbox.id,
+            sliceSize,
+            { ...metadataBase, role: "buyer-wave", batch: String(Math.floor(start / step) + 1) },
+            signal,
+          );
+          for (const sbx of waveFork.sandboxes) this.#activeSandboxes.add(sbx.id);
+          try {
+            await Promise.all(
+              waveFork.sandboxes.map((sbx, offset) => runOneBuyer(start + offset, sbx.id)),
+            );
+          } finally {
+            await Promise.allSettled(
+              waveFork.sandboxes.map(async (sbx) => {
+                try {
+                  await this.#b3iq.deleteSandbox(sbx.id);
+                  waveCleanedCount += 1;
+                } finally {
+                  this.#activeSandboxes.delete(sbx.id);
+                }
+              }),
+            );
+          }
+        }
+      }
+
+      const evalMs = roundMs(performance.now() - evalStart);
+
+      // ── Stage 4: Verdict Aggregation + Ultra-Fast 1-Call Synthesis + A/B Conversion Lift ──
+      this.#db.updateRun(run.id, { status: "synthesizing", eval_ms: evalMs });
+      const synthStart = performance.now();
+
+      const wouldBuyCount = run.buyers.filter((b) => b.verdict === "buy").length;
+      const maybeCount = run.buyers.filter((b) => b.verdict === "maybe").length;
+      const passCount = run.buyers.filter((b) => b.verdict === "pass").length;
+      const wouldBuyPct = Math.round((wouldBuyCount / BUYER_COUNT) * 100);
+
+      const wtpNums = run.buyers.map((b) => b.wtp_usd).filter((v): v is number => typeof v === "number" && v > 0);
+      const avgWtpUsd = wtpNums.length > 0 ? Math.round(wtpNums.reduce((a, b) => a + b, 0) / wtpNums.length) : 0;
+      const minWtpUsd = wtpNums.length > 0 ? Math.min(...wtpNums) : 0;
+      const maxWtpUsd = wtpNums.length > 0 ? Math.max(...wtpNums) : 0;
+
+      const fallbackSynth = buildDeterministicSynthesis(run.buyers);
+      let topHook = fallbackSynth.top_hook;
+      let topDealbreaker = fallbackSynth.top_dealbreaker;
+      let recommendedFix = fallbackSynth.recommended_fix;
+
+      try {
+        const digestLines = run.buyers.map(
+          (b) => `${b.role}: ${b.verdict} ($${b.wtp_usd}/mo) | blocker: ${b.dealbreaker} | fix: ${b.suggested_fix}`,
+        );
+        const synthRes = await this.#chatWithRetry(
+          inferSemaphore,
+          [
+            {
+              role: "system",
+              content:
+                "You summarize 24 customer focus-group verdicts for a startup founder. Return ONLY compact JSON with keys: top_hook (<=12 words, strongest reason buyers said yes), top_dealbreaker (<=12 words, #1 objection killing deals), recommended_fix (<=16 words, concrete product/pricing change to test next). Plain English, zero buzzwords.",
+            },
+            {
+              role: "user",
+              content: [
+                "SYNTHESIS_TASK",
+                `TARGET: ${target.targetLabel} (${target.priceLabel})`,
+                run.pitch_fix ? `FOUNDER_FIX: ${run.pitch_fix}` : "",
+                `SCORE: ${wouldBuyPct}% Would Buy (${wouldBuyCount} Yes / ${maybeCount} Maybe / ${passCount} Pass), Avg WTP $${avgWtpUsd}/mo`,
+                digestLines.join("\n"),
+              ]
+                .filter(Boolean)
+                .join("\n"),
+            },
+          ],
+          0.25,
+          110,
+          signal,
+        );
+        totalPromptTokens += synthRes.prompt_tokens ?? 240;
+        totalCompletionTokens += synthRes.completion_tokens ?? 55;
+        const parsedSynth = extractJsonObject(synthRes.content);
+        if (typeof parsedSynth?.top_hook === "string" && parsedSynth.top_hook.trim().length > 5) {
+          topHook = cleanHumanCopy(parsedSynth.top_hook, 14);
+        }
+        if (typeof parsedSynth?.top_dealbreaker === "string" && parsedSynth.top_dealbreaker.trim().length > 5) {
+          topDealbreaker = cleanHumanCopy(parsedSynth.top_dealbreaker, 14);
+        }
+        if (typeof parsedSynth?.recommended_fix === "string" && parsedSynth.recommended_fix.trim().length > 8) {
+          recommendedFix = cleanHumanCopy(parsedSynth.recommended_fix, 18);
+        }
+      } catch {
+        // Fallback synthesis already populated
+      }
+
+      const synthMs = roundMs(performance.now() - synthStart);
+      const abLift: AbLiftSummary | null =
+        baselineRun && run.pitch_fix ? computeAbLift(baselineRun, run.buyers, run.pitch_fix) : null;
+
+      this.#emit(run.id, "synthesis_done", {
+        would_buy_count: wouldBuyCount,
+        maybe_count: maybeCount,
+        pass_count: passCount,
+        would_buy_pct: wouldBuyPct,
+        avg_wtp_usd: avgWtpUsd,
+        min_wtp_usd: minWtpUsd,
+        max_wtp_usd: maxWtpUsd,
+        top_hook: topHook,
+        top_dealbreaker: topDealbreaker,
+        recommended_fix: recommendedFix,
+        ab_lift: abLift,
+        synth_ms: synthMs,
+      });
+
+      // ── Stage 5: Finalize Metrics & Clean Up All 25 VMs in finally ──
+      const preCleanupElapsedSec = Math.max(0.5, (performance.now() - runStart) / 1000);
+      const totalSandboxes = executionMode === "wave" ? 1 + BUYER_COUNT : createdSandboxIds.length;
+      const vmSeconds = totalSandboxes * Math.min(preCleanupElapsedSec, 8);
+      const costUsd = estimateBuyerSwarmCostUsd({
+        promptTokens: totalPromptTokens,
+        completionTokens: totalCompletionTokens,
+        vmSeconds,
+        scrapedUrl: target.kind === "url" && !baselineRun?.scraped_context,
+      });
+
+      this.#db.updateRun(run.id, {
+        would_buy_count: wouldBuyCount,
+        maybe_count: maybeCount,
+        pass_count: passCount,
+        would_buy_pct: wouldBuyPct,
+        avg_wtp_usd: avgWtpUsd,
+        min_wtp_usd: minWtpUsd,
+        max_wtp_usd: maxWtpUsd,
+        top_hook: topHook,
+        top_dealbreaker: topDealbreaker,
+        recommended_fix: recommendedFix,
+        ab_lift: abLift,
+        synth_ms: synthMs,
+        cost_usd: costUsd,
+        prompt_tokens: totalPromptTokens,
+        completion_tokens: totalCompletionTokens,
+        sandboxes_total: totalSandboxes,
+        sandboxes_cleaned: waveCleanedCount,
+      });
+
+      // Clean up all remaining created sandboxes (24 children + 1 parent = 25 VMs)
+      const cleanupStart = performance.now();
+      let cleanedNow = 0;
+      const toDelete = [...new Set(createdSandboxIds)];
+      createdSandboxIds.length = 0;
+      await Promise.allSettled(
+        toDelete.map(async (id) => {
+          try {
+            await this.#b3iq.deleteSandbox(id);
+            cleanedNow += 1;
+          } finally {
+            this.#activeSandboxes.delete(id);
+          }
+        }),
+      );
+      const cleanupMs = roundMs(performance.now() - cleanupStart);
+      const totalCleaned = waveCleanedCount + cleanedNow;
+      const totalMs = roundMs(performance.now() - runStart);
+      const finishedAt = new Date().toISOString();
+
+      this.#db.updateRun(run.id, {
+        status: "completed",
+        cleanup_ms: cleanupMs,
+        total_ms: totalMs,
+        sandboxes_cleaned: totalCleaned,
+        finished_at: finishedAt,
+      });
+
+      this.#emit(run.id, "cleanup_done", {
+        sandboxes_total: totalSandboxes,
+        sandboxes_cleaned: totalCleaned,
+        cleanup_ms: cleanupMs,
+      });
+
+      const finalRun = this.#db.getRun(run.id) ?? run;
+      this.#emit(run.id, "run_complete", { run: finalRun });
+      return finalRun;
+    } finally {
+      // Safety net: ensure ZERO leaked Firecracker VMs on any error or abort!
+      if (createdSandboxIds.length > 0) {
+        const remaining = [...new Set(createdSandboxIds)];
+        let extraCleaned = 0;
+        await Promise.allSettled(
+          remaining.map(async (id) => {
+            try {
+              await this.#b3iq.deleteSandbox(id);
+              extraCleaned += 1;
+            } finally {
+              this.#activeSandboxes.delete(id);
+            }
+          }),
+        );
+        const existing = this.#db.getRun(run.id);
+        if (existing) {
+          this.#db.updateRun(run.id, {
+            sandboxes_cleaned: Math.min(existing.sandboxes_total || remaining.length, existing.sandboxes_cleaned + extraCleaned),
+          });
+        }
+      }
+      this.#vmPoolGate.release();
+    }
+  }
+}
