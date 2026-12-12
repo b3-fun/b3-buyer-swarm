@@ -601,6 +601,13 @@ function buildDeterministicSynthesis(
   };
 }
 
+interface ForkChunkOutcome {
+  sandboxes: SandboxInfo[];
+  duration_ms: number;
+  server_timing: ForkBatchTelemetry["server_timing"];
+  usedFallback: boolean;
+}
+
 export class BuyerSwarmEngine {
   readonly #config: AppConfig;
   readonly #db: BuyerSwarmDB;
@@ -854,12 +861,7 @@ export class BuyerSwarmEngine {
     count: number,
     metadata: Record<string, string>,
     signal: AbortSignal,
-  ): Promise<{
-    sandboxes: SandboxInfo[];
-    duration_ms: number;
-    server_timing: ForkBatchTelemetry["server_timing"];
-    usedFallback: boolean;
-  }> {
+  ): Promise<ForkChunkOutcome> {
     try {
       const res = await this.#b3iq.forkSandbox(parentId, count, metadata, signal);
       for (const sbx of res.sandboxes) this.#activeSandboxes.add(sbx.id);
@@ -910,7 +912,6 @@ export class BuyerSwarmEngine {
     const runStart = performance.now();
     const buyerCount = run.buyer_count;
     const inferSemaphore = new AsyncSemaphore(this.#config.inferConcurrency);
-    const waveSemaphore = new AsyncSemaphore(MAX_CONCURRENT_WAVES);
 
     let parentSandboxId: string | null = null;
     let totalPromptTokens = 0;
@@ -1096,65 +1097,56 @@ export class BuyerSwarmEngine {
         for (const b of baselineRun.buyers) prevByPersonaId.set(b.persona_id, b);
       }
 
-      // Track 1: Pipelined 10-VM Firecracker Waves
-      // Serialize parent snapshot fork (forkMutex=1 -> zero parent lock contention, ~200ms/wave!)
-      // while allowing 2 waves active concurrently (waveSemaphore=2 -> <=21 active VMs peak)
-      // so wave k+1 forks while wave k executes & tears down!
-      const forkMutex = new AsyncSemaphore(1);
+      // Track 1: Pipelined 20-VM Super-Waves (2 × fork(10) back-to-back -> 20× parallel exec -> 20× parallel delete)
+      // Eliminates fork-vs-delete snapshot lock contention while strictly capping peak VMs at <= 21 (well under org 40 cap!)
       let firstWaveForkMs: number | null = null;
+      const superWaveSize = FORK_WAVE_SIZE * MAX_CONCURRENT_WAVES; // 20 VMs per super-wave
       const vmPipelinePromise = (async () => {
-        const waveTasks = Array.from({ length: totalWaves }, async (_, waveIdx) => {
-          const startIdx = waveIdx * FORK_WAVE_SIZE;
-          const waveSize = Math.min(FORK_WAVE_SIZE, buyerCount - startIdx);
+        let waveCounter = 0;
+        for (let superStart = 0; superStart < buyerCount; superStart += superWaveSize) {
+          const superCount = Math.min(superWaveSize, buyerCount - superStart);
+          const superSandboxes: SandboxInfo[] = [];
 
-          await waveSemaphore.acquire(signal);
-          let waveSandboxes: SandboxInfo[] = [];
           try {
-            let forked: Awaited<ReturnType<BuyerSwarmEngine["#forkChunkWithAdaptiveFallback"]>>;
-            await forkMutex.acquire(signal);
-            try {
-              forked = await this.#forkChunkWithAdaptiveFallback(
+            // Fork sub-waves of 10 back-to-back with ZERO delete contention
+            for (let subOffset = 0; subOffset < superCount; subOffset += FORK_WAVE_SIZE) {
+              const subSize = Math.min(FORK_WAVE_SIZE, superCount - subOffset);
+              waveCounter += 1;
+              const forked = await this.#forkChunkWithAdaptiveFallback(
                 parentSandbox.id,
-                waveSize,
-                { ...metadataBase, role: "buyer", wave: String(waveIdx + 1) },
+                subSize,
+                { ...metadataBase, role: "buyer", wave: String(waveCounter) },
                 signal,
               );
-            } finally {
-              forkMutex.release();
-            }
-            waveSandboxes = forked.sandboxes;
-            sandboxesSpawned += waveSandboxes.length;
-            recordPeak();
-            if (forked.usedFallback && executionMode === "live") {
-              executionMode = "live"; // still 100% real Firecracker VMs
-            }
-            if (firstWaveForkMs === null) {
-              firstWaveForkMs = forked.duration_ms;
+              superSandboxes.push(...forked.sandboxes);
+              sandboxesSpawned += forked.sandboxes.length;
+              recordPeak();
+              if (firstWaveForkMs === null) firstWaveForkMs = forked.duration_ms;
+
+              forkBatches.push({
+                batch: waveCounter,
+                count: forked.sandboxes.length,
+                duration_ms: forked.duration_ms,
+                sandbox_ids: forked.sandboxes.map((s) => s.id),
+                server_timing: forked.server_timing,
+              });
+
+              this.#emit(run.id, "wave_forked", {
+                wave: waveCounter,
+                total_waves: totalWaves,
+                count: forked.sandboxes.length,
+                duration_ms: forked.duration_ms,
+                spawned_so_far: sandboxesSpawned,
+                peak_concurrent_vms: peakConcurrentVms,
+                start_index: superStart + subOffset,
+                sandbox_ids: forked.sandboxes.map((s) => s.id),
+              });
             }
 
-            forkBatches.push({
-              batch: waveIdx + 1,
-              count: waveSandboxes.length,
-              duration_ms: forked.duration_ms,
-              sandbox_ids: waveSandboxes.map((s) => s.id),
-              server_timing: forked.server_timing,
-            });
-
-            this.#emit(run.id, "wave_forked", {
-              wave: waveIdx + 1,
-              total_waves: totalWaves,
-              count: waveSandboxes.length,
-              duration_ms: forked.duration_ms,
-              spawned_so_far: sandboxesSpawned,
-              peak_concurrent_vms: peakConcurrentVms,
-              start_index: startIdx,
-              sandbox_ids: waveSandboxes.map((s) => s.id),
-            });
-
-            // Execute isolated ROI/elasticity + egress-deny probe in all 10 VMs of this wave in parallel
+            // Execute isolated ROI/elasticity + egress-deny probe across all 20 VMs in parallel
             await Promise.all(
-              waveSandboxes.map(async (sbx, offset) => {
-                const idx = startIdx + offset;
+              superSandboxes.map(async (sbx, offset) => {
+                const idx = superStart + offset;
                 const persona = personas[idx];
                 const execStart = performance.now();
                 try {
@@ -1198,16 +1190,15 @@ export class BuyerSwarmEngine {
               }),
             );
           } catch (err) {
-            for (let offset = 0; offset < waveSize; offset += 1) {
-              vmRejecters[startIdx + offset](err);
+            for (let offset = 0; offset < superCount; offset += 1) {
+              vmRejecters[superStart + offset](err);
             }
             throw err;
           } finally {
-            // Destroy all 10 wave child VMs immediately BEFORE releasing waveSemaphore!
-            if (waveSandboxes.length > 0) {
+            if (superSandboxes.length > 0) {
               const delStart = performance.now();
               await Promise.allSettled(
-                waveSandboxes.map(async (sbx) => {
+                superSandboxes.map(async (sbx) => {
                   try {
                     await this.#b3iq.deleteSandbox(sbx.id);
                     sandboxesCleaned += 1;
@@ -1218,11 +1209,8 @@ export class BuyerSwarmEngine {
               );
               totalCleanupMs += performance.now() - delStart;
             }
-            waveSemaphore.release();
           }
-        });
-
-        await Promise.all(waveTasks);
+        }
       })();
 
       // Track 2: Concurrent 16-wide b3os/default inferences fused with each buyer's real Firecracker VM result!
