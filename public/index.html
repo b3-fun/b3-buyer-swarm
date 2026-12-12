@@ -14,13 +14,13 @@
         document.documentElement.dataset.theme = "light";
       }
     </script>
-    <title>Buyer Swarm — 24 Live AI Customers on B3IQ</title>
+    <title>Buyer Swarm — 100 Live AI Customers in Isolated MicroVMs on B3IQ</title>
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="stylesheet" href="./b3iq-ui.css" />
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
-    <a class="skip-link" href="#arena-section">Skip to 24-buyer arena</a>
+    <a class="skip-link" href="#stadium-section">Skip to 100-buyer stadium</a>
 
     <header class="topbar">
       <div class="topbar-inner b3-topbar">
@@ -34,13 +34,13 @@
             </svg>
           </span>
           <h1 class="brand-title">Buyer Swarm</h1>
-          <span class="brand-subtitle">24 Live AI Customers in Isolated MicroVMs</span>
+          <span id="brand-subtitle" class="brand-subtitle">100 Live AI Customers in Isolated MicroVMs</span>
         </div>
 
         <div class="b3-topbar-right">
           <span id="runtime-status" class="b3-status-inline" data-tone="live" title="Swarm runtime status">
             <span id="runtime-dot" class="b3-live-dot" aria-hidden="true"></span>
-            <span id="runtime-label" class="tabular-nums">Ready · 24 buyers</span>
+            <span id="runtime-label" class="tabular-nums">Ready · 100 buyers</span>
           </span>
 
           <span class="b3-vdiv" aria-hidden="true"></span>
@@ -84,7 +84,7 @@
     </header>
 
     <main class="workspace">
-      <!-- Hero Pitch / Startup URL Bar -->
+      <!-- Hero Pitch, Scale Selector (50 | 100 | 200 Mega), and Preset Bar -->
       <section class="b3-card pitch-card" aria-label="Test any startup or pitch">
         <form id="pitch-form" class="pitch-form" novalidate>
           <div class="pitch-row">
@@ -113,29 +113,35 @@
                 type="text"
                 inputmode="numeric"
                 class="b3-sunken b3-input price-input tabular-nums"
-                placeholder="Auto/mo"
+                placeholder="Auto"
                 maxlength="12"
                 autocomplete="off"
                 aria-label="Optional monthly price in USD"
               />
             </div>
 
+            <div id="scale-picker" class="b3-seg scale-seg" data-size="lg" role="group" aria-label="Number of live AI buyers">
+              <button type="button" data-scale="50" aria-pressed="false">50</button>
+              <button type="button" data-scale="100" aria-pressed="true" class="active">100 Buyers</button>
+              <button type="button" data-scale="200" aria-pressed="false">200 Mega</button>
+            </div>
+
             <button type="submit" id="btn-launch" class="b3-btn b3-btn-brand launch-btn">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M8.8 1.8 3.6 8.6h4.2l-.6 5.6 5.2-6.8H8.2l.6-5.6Z" />
               </svg>
-              <span id="btn-launch-label">Test with 24 Buyers</span>
+              <span id="btn-launch-label">Unleash 100 Buyers</span>
             </button>
           </div>
 
           <div class="preset-strip">
             <div id="preset-chips" class="preset-chips" role="group" aria-label="Example startups and pitches"></div>
-            <div class="preset-meta">
-              <span>24 real customers</span>
+            <div id="preset-meta" class="preset-meta tabular-nums">
+              <span>100 real customers</span>
               <span class="meta-dot" aria-hidden="true">·</span>
-              <span>25 Firecracker VMs</span>
+              <span>101 Firecracker VMs</span>
               <span class="meta-dot" aria-hidden="true">·</span>
-              <span>~7s · 0 API keys</span>
+              <span>~6s · &lt;1¢ · 0 API keys</span>
             </div>
           </div>
         </form>
@@ -145,8 +151,8 @@
       <section id="ab-lift-banner" class="b3-card ab-banner" hidden aria-live="polite">
         <div class="ab-banner-left">
           <span class="b3-pill" data-tone="success">A/B Pitch Fix Lift</span>
-          <strong id="ab-lift-headline" class="ab-lift-headline tabular-nums">46% → 79% Would Buy (+33 pts)</strong>
-          <span id="ab-lift-sub" class="ab-lift-sub tabular-nums">+$11/mo Avg WTP · 8 buyers flipped to Buy</span>
+          <strong id="ab-lift-headline" class="ab-lift-headline tabular-nums">44% → 67% Would Buy (+23 pts)</strong>
+          <span id="ab-lift-sub" class="ab-lift-sub tabular-nums">+$9/mo Avg WTP · 23 buyers flipped across 101 VMs</span>
         </div>
         <div class="ab-banner-right">
           <span id="ab-fix-chip" class="ab-fix-chip"></span>
@@ -156,11 +162,11 @@
         </div>
       </section>
 
-      <!-- Executive Verdict Strip + Live Speed Race Bar -->
-      <section class="summary-grid" aria-label="Live verdict and speed comparison">
-        <!-- Unified 4-Cell Verdict Strip -->
-        <div class="b3-strip verdict-strip" aria-live="polite">
-          <div class="verdict-cell gauge-cell">
+      <!-- Top Executive Verdict + 10-Segment PMF Bars + Live Speed Race -->
+      <section class="summary-grid" aria-label="Live verdict, 10-segment PMF, and speed race">
+        <div class="b3-card exec-panel" aria-live="polite">
+          <!-- KPIs: Would Buy Gauge + Avg WTP -->
+          <div class="exec-kpi-col">
             <div class="gauge-wrap">
               <svg class="gauge-svg" viewBox="0 0 48 48" aria-hidden="true">
                 <circle class="gauge-track" cx="24" cy="24" r="19" />
@@ -172,43 +178,58 @@
                   <strong id="kpi-would-buy" class="b3-kpi">—</strong>
                   <span id="kpi-ab-delta" class="delta-badge tabular-nums" hidden></span>
                 </div>
-                <span id="kpi-split" class="verdict-sub tabular-nums">24 buyers ready</span>
+                <span id="kpi-split" class="verdict-sub tabular-nums">100 buyers ready</span>
               </div>
             </div>
-          </div>
 
-          <div class="verdict-cell">
-            <span class="b3-label">Avg Willingness to Pay</span>
-            <div class="kpi-line">
-              <strong id="kpi-wtp" class="b3-kpi">—</strong>
-              <span id="kpi-wtp-delta" class="delta-badge tabular-nums" hidden></span>
+            <div class="wtp-mini">
+              <span class="b3-label">Avg WTP</span>
+              <div class="kpi-line">
+                <strong id="kpi-wtp" class="wtp-val tabular-nums">—</strong>
+                <span id="kpi-wtp-delta" class="delta-badge tabular-nums" hidden></span>
+              </div>
+              <span id="kpi-wtp-range" class="verdict-sub tabular-nums">Monthly price ceiling</span>
             </div>
-            <span id="kpi-wtp-range" class="verdict-sub tabular-nums">Monthly price ceiling</span>
           </div>
 
-          <div class="verdict-cell insight-cell">
-            <span class="b3-label insight-label"><span class="tone-dot tone-buy"></span>Top Hook</span>
-            <p id="kpi-top-hook" class="insight-text">Launch a test to see why buyers say yes.</p>
+          <div class="exec-vdiv" aria-hidden="true"></div>
+
+          <!-- 10-Segment PMF Mini Bar Chart -->
+          <div class="exec-pmf-col">
+            <div class="pmf-head">
+              <span class="b3-label pmf-title">10-Segment PMF</span>
+              <span class="pmf-hint">Click any segment to highlight</span>
+            </div>
+            <div id="pmf-bars" class="pmf-bars"></div>
           </div>
 
-          <div class="verdict-cell insight-cell">
-            <span class="b3-label insight-label"><span class="tone-dot tone-pass"></span>#1 Dealbreaker</span>
-            <p id="kpi-dealbreaker" class="insight-text">Sharpest objection across all 24 segments.</p>
+          <div class="exec-vdiv" aria-hidden="true"></div>
+
+          <!-- Top Hook + #1 Dealbreaker -->
+          <div class="exec-insights-col">
+            <div class="insight-block">
+              <span class="b3-label insight-label"><span class="tone-dot tone-buy"></span>Top Hook</span>
+              <p id="kpi-top-hook" class="insight-text">Launch 100 buyers to see why segments convert.</p>
+            </div>
+            <div class="insight-block">
+              <span class="b3-label insight-label"><span class="tone-dot tone-pass"></span>#1 Dealbreaker</span>
+              <p id="kpi-dealbreaker" class="insight-text">Recurring blocker across all 10 market segments.</p>
+            </div>
           </div>
         </div>
 
-        <!-- Live Speed Race Card (THE VC VALUE PROP) -->
+        <!-- Live Speed Race Card (Dynamic for 50 / 100 / 200 Buyers) -->
         <div class="b3-card race-card" aria-label="B3IQ vs Legacy Cloud Stack speed race">
           <div class="race-head">
             <span class="race-title">Live Speed Race</span>
-            <span id="race-multiplier" class="b3-pill" data-tone="brand">~14× faster · 45× cheaper</span>
+            <span id="race-multiplier" class="b3-pill" data-tone="brand">~70× faster · ~200× cheaper</span>
           </div>
 
           <div class="race-rows">
             <div class="race-row">
               <div class="race-row-top">
-                <span class="race-name race-name-b3">B3IQ All-in-One Swarm</span>
-                <span id="race-b3-meta" class="race-meta tabular-nums">24 VMs · ~7s · $0.009 · 1 platform</span>
+                <span class="race-name race-name-b3">B3IQ Unified Swarm</span>
+                <span id="race-b3-meta" class="race-meta tabular-nums">100 VMs · ~6s · $0.008 · 1 platform</span>
               </div>
               <div class="race-track">
                 <div id="race-b3-bar" class="race-bar race-bar-b3" style="width: 0%"></div>
@@ -218,7 +239,7 @@
             <div class="race-row">
               <div class="race-row-top">
                 <span class="race-name">Legacy Stack <span class="race-stack-hint">AWS + E2B + OpenAI + Firecrawl</span></span>
-                <span id="race-legacy-meta" class="race-meta tabular-nums">~95s est · $0.42 · 4 vendors</span>
+                <span id="race-legacy-meta" class="race-meta tabular-nums">~6.5 min est · $1.80 · 4 vendors</span>
               </div>
               <div class="race-track">
                 <div id="race-legacy-bar" class="race-bar race-bar-legacy" style="width: 0%"></div>
@@ -228,8 +249,8 @@
         </div>
       </section>
 
-      <!-- Drop-the-Mic VC Action Bar: Tweak Pitch & Re-Test All 24 Buyers -->
-      <section id="retest-bar" class="b3-card retest-card" aria-label="Test a pitch fix on all 24 buyers">
+      <!-- Drop-the-Mic VC Action Bar: Tweak Pitch & Re-Test All 100 Buyers -->
+      <section id="retest-bar" class="b3-card retest-card" aria-label="Test a pitch fix on all buyers">
         <form id="retest-form" class="retest-form" novalidate>
           <span class="b3-pill retest-pill" data-tone="brand">Test a Fix</span>
           <input
@@ -237,7 +258,7 @@
             name="pitch_fix"
             type="text"
             class="b3-sunken b3-input retest-input"
-            placeholder="Add SOC-2 compliance badge, 14-day free trial, and $19/mo starter plan"
+            placeholder="Publish SOC-2 Type II + SAML SSO on all tiers, 14-day free trial, and free guest seats"
             maxlength="320"
             autocomplete="off"
             aria-label="Editable 1-line pitch or pricing fix to test"
@@ -247,50 +268,64 @@
               <path d="M13.2 8a5.2 5.2 0 1 1-1.4-3.5" />
               <path d="M13.4 2.4v2.8h-2.8" />
             </svg>
-            <span id="btn-retest-label">Re-Test All 24 Buyers</span>
+            <span id="btn-retest-label">Re-Test All 100 Buyers</span>
           </button>
         </form>
       </section>
 
-      <!-- Main Visual Stage: 1 -> 24 Ignition Visual + 6x4 Grid of 24 Live Buyers -->
-      <section id="arena-section" class="b3-card arena-card" aria-label="24-Buyer Live Focus Group">
-        <div class="arena-head">
-          <div class="arena-head-left">
-            <h2 class="b3-heading">24-Buyer Focus Group</h2>
-            <span id="target-badge" class="b3-pill" data-tone="quiet">No test running</span>
+      <!-- MAIN VISUAL SHOWSTOPPER: Live 10x10 Stadium Matrix + Live Streaming Quote Feed -->
+      <section id="stadium-section" class="stadium-layout" aria-label="100-Buyer Live Stadium Matrix and Reactions">
+        <div class="b3-card stadium-card">
+          <div class="stadium-head">
+            <div class="stadium-head-left">
+              <h2 id="stadium-title" class="b3-heading">100-Buyer Stadium</h2>
+              <span id="target-badge" class="b3-pill" data-tone="quiet">Ready</span>
+              <span id="wave-telemetry" class="wave-telemetry tabular-nums">10×10 COW waves · 101 VMs</span>
+              <button type="button" id="btn-clear-segment" class="b3-btn b3-btn-quiet" data-size="xs" hidden>
+                Clear segment ×
+              </button>
+            </div>
 
-            <!-- 1 -> 24 Live Swarm Ignition Visual -->
-            <div class="ignition-strip" id="ignition-strip" title="1 parent Firecracker microVM forking into 24 live isolated buyer microVMs">
-              <svg id="ignition-svg" class="ignition-svg" viewBox="0 0 216 26" aria-hidden="true"></svg>
-              <span id="ignition-telemetry" class="ignition-telemetry tabular-nums">1 → 24 COW fork</span>
+            <div class="stadium-head-right">
+              <div id="filter-tabs" class="b3-seg" role="tablist" aria-label="Filter stadium by verdict">
+                <button type="button" role="tab" data-filter="all" aria-selected="true" class="active">
+                  All <span id="cnt-all" class="seg-cnt tabular-nums">100</span>
+                </button>
+                <button type="button" role="tab" data-filter="buy" aria-selected="false">
+                  Buy <span id="cnt-buy" class="seg-cnt tabular-nums">0</span>
+                </button>
+                <button type="button" role="tab" data-filter="maybe" aria-selected="false">
+                  Maybe <span id="cnt-maybe" class="seg-cnt tabular-nums">0</span>
+                </button>
+                <button type="button" role="tab" data-filter="pass" aria-selected="false">
+                  Pass <span id="cnt-pass" class="seg-cnt tabular-nums">0</span>
+                </button>
+                <button type="button" role="tab" data-filter="flipped" id="tab-flipped" aria-selected="false" hidden>
+                  Flipped <span id="cnt-flipped" class="seg-cnt tabular-nums">0</span>
+                </button>
+              </div>
             </div>
           </div>
 
-          <div class="arena-head-right">
-            <div id="filter-tabs" class="b3-seg" role="tablist" aria-label="Filter buyers by verdict">
-              <button type="button" role="tab" data-filter="all" aria-selected="true" class="active">
-                All <span id="cnt-all" class="seg-cnt tabular-nums">24</span>
-              </button>
-              <button type="button" role="tab" data-filter="buy" aria-selected="false">
-                Would Buy <span id="cnt-buy" class="seg-cnt tabular-nums">0</span>
-              </button>
-              <button type="button" role="tab" data-filter="maybe" aria-selected="false">
-                Maybe <span id="cnt-maybe" class="seg-cnt tabular-nums">0</span>
-              </button>
-              <button type="button" role="tab" data-filter="pass" aria-selected="false">
-                Pass <span id="cnt-pass" class="seg-cnt tabular-nums">0</span>
-              </button>
-              <button type="button" role="tab" data-filter="flipped" id="tab-flipped" aria-selected="false" hidden>
-                Flipped <span id="cnt-flipped" class="seg-cnt tabular-nums">0</span>
-              </button>
-            </div>
-          </div>
+          <!-- 10 Segment Rows x 10 (or 5 or 20) Tactile Buyer Tiles -->
+          <div id="stadium-matrix" class="stadium-matrix" role="grid" aria-live="polite"></div>
         </div>
 
-        <div id="buyer-grid" class="buyer-grid" role="list" aria-live="polite"></div>
+        <!-- Right Side Rail: Live Streaming Reaction Feed -->
+        <aside class="b3-card feed-card" aria-label="Live highlighted buyer reactions">
+          <div class="feed-head">
+            <h2 class="feed-title">Live Buyer Reactions</h2>
+            <div id="feed-tabs" class="b3-seg feed-seg" role="tablist" aria-label="Filter quote feed">
+              <button type="button" role="tab" data-feed="mix" aria-selected="true" class="active">Top</button>
+              <button type="button" role="tab" data-feed="flipped" id="feed-tab-flipped" aria-selected="false" hidden>Flips</button>
+              <button type="button" role="tab" data-feed="pass" aria-selected="false">Critics</button>
+            </div>
+          </div>
+          <div id="quote-feed" class="quote-feed" aria-live="polite"></div>
+        </aside>
       </section>
 
-      <!-- Collapsible Infrastructure Proof Drawer (Zero terminal noise on main stage!) -->
+      <!-- Collapsible Infrastructure Proof Drawer (Zero terminal logs on main stage!) -->
       <details id="infra-drawer" class="b3-card infra-drawer">
         <summary class="infra-summary">
           <div class="infra-summary-left">
@@ -298,9 +333,9 @@
               <path d="M6 4l4 4-4 4" />
             </svg>
             <span class="infra-title">Infrastructure Proof</span>
-            <span id="infra-pill" class="b3-pill" data-tone="quiet">25 Firecracker microVMs · egress: deny</span>
+            <span id="infra-pill" class="b3-pill" data-tone="quiet">101 Firecracker microVMs · egress: deny</span>
           </div>
-          <span id="infra-metrics-inline" class="infra-inline tabular-nums">Click to inspect real Firecracker VM IDs, Server-Timing, & cost</span>
+          <span id="infra-metrics-inline" class="infra-inline tabular-nums">Click to inspect real Firecracker VM IDs, pipelined COW wave timings, &amp; cost</span>
         </summary>
 
         <div class="infra-body">
@@ -314,15 +349,15 @@
               <strong id="proof-boot" class="mono">—</strong>
             </div>
             <div class="infra-stat">
-              <span class="b3-label">1 → 24 COW Fork (3×8)</span>
+              <span class="b3-label">Pipelined COW Waves</span>
               <strong id="proof-fork" class="mono">—</strong>
             </div>
             <div class="infra-stat">
-              <span class="b3-label">Sandboxes Cleaned</span>
+              <span class="b3-label">VMs Spawned / Cleaned</span>
               <strong id="proof-cleanup" class="mono">—</strong>
             </div>
             <div class="infra-stat">
-              <span class="b3-label">Tokens & Cost</span>
+              <span class="b3-label">Tokens &amp; Cost</span>
               <strong id="proof-cost" class="mono">—</strong>
             </div>
           </div>
@@ -340,6 +375,7 @@
                 <tr>
                   <th>#</th>
                   <th>Buyer</th>
+                  <th>Segment</th>
                   <th>Firecracker Sandbox ID</th>
                   <th>Egress</th>
                   <th>VM Exec</th>
@@ -353,6 +389,9 @@
         </div>
       </details>
     </main>
+
+    <!-- Snappy Hover Preview Card for Stadium Tiles -->
+    <div id="tile-tooltip" class="tile-tooltip" hidden role="tooltip"></div>
 
     <!-- Native Modal Dialog: Buyer Deep-Dive Inspector -->
     <dialog id="buyer-dialog" class="inspector-dialog" closedby="any" aria-labelledby="dlg-buyer-name">
@@ -419,7 +458,7 @@
       <div class="dlg-head">
         <div>
           <h1 id="dlg-history-title" class="dlg-title">Saved Buyer Swarm Runs</h1>
-          <p class="dlg-sub">Persisted in SQLite — click any run to inspect or run an A/B fix</p>
+          <p class="dlg-sub">Persisted in SQLite — click any 50, 100, or 200-buyer run to inspect or A/B re-test</p>
         </div>
         <form method="dialog">
           <button type="submit" class="b3-btn b3-btn-raised" data-size="sm" data-icon aria-label="Close run history" autofocus>

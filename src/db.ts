@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import type {
   AbLiftSummary,
   BuyerResultRecord,
+  BuyerScale,
   BuyerSegment,
   BuyerVerdict,
   BuyerVmMetrics,
@@ -14,6 +15,7 @@ import type {
   RunStatus,
   RunSummary,
   ScrapedSiteContext,
+  SegmentPmfStat,
 } from "./types.ts";
 
 export class BuyerSwarmDB {
@@ -41,6 +43,7 @@ export class BuyerSwarmDB {
         preset_id TEXT,
         parent_run_id TEXT,
         pitch_fix TEXT,
+        buyer_count INTEGER NOT NULL DEFAULT 100,
         input_kind TEXT NOT NULL,
         raw_input TEXT NOT NULL,
         target_label TEXT NOT NULL,
@@ -63,6 +66,7 @@ export class BuyerSwarmDB {
         total_ms REAL,
         sandboxes_total INTEGER NOT NULL DEFAULT 0,
         sandboxes_cleaned INTEGER NOT NULL DEFAULT 0,
+        peak_concurrent_vms INTEGER NOT NULL DEFAULT 0,
         would_buy_count INTEGER NOT NULL DEFAULT 0,
         maybe_count INTEGER NOT NULL DEFAULT 0,
         pass_count INTEGER NOT NULL DEFAULT 0,
@@ -70,6 +74,7 @@ export class BuyerSwarmDB {
         avg_wtp_usd REAL NOT NULL DEFAULT 0,
         min_wtp_usd REAL NOT NULL DEFAULT 0,
         max_wtp_usd REAL NOT NULL DEFAULT 0,
+        segment_stats_json TEXT NOT NULL DEFAULT '[]',
         top_hook TEXT,
         top_dealbreaker TEXT,
         recommended_fix TEXT,
@@ -77,8 +82,8 @@ export class BuyerSwarmDB {
         cost_usd REAL NOT NULL DEFAULT 0,
         prompt_tokens INTEGER NOT NULL DEFAULT 0,
         completion_tokens INTEGER NOT NULL DEFAULT 0,
-        legacy_est_s REAL NOT NULL DEFAULT 95,
-        legacy_est_cost_usd REAL NOT NULL DEFAULT 0.42,
+        legacy_est_s REAL NOT NULL DEFAULT 390,
+        legacy_est_cost_usd REAL NOT NULL DEFAULT 1.8,
         error_message TEXT,
         demo_mode INTEGER NOT NULL DEFAULT 0,
         created_at TEXT NOT NULL,
@@ -93,6 +98,7 @@ export class BuyerSwarmDB {
         name TEXT NOT NULL,
         monogram TEXT NOT NULL,
         role TEXT NOT NULL,
+        short_role TEXT NOT NULL DEFAULT '',
         context TEXT NOT NULL,
         segment TEXT NOT NULL,
         avatar_shape TEXT NOT NULL,
@@ -121,6 +127,19 @@ export class BuyerSwarmDB {
       CREATE INDEX IF NOT EXISTS idx_runs_created_at ON runs(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_buyer_results_run ON buyer_results(run_id, buyer_index);
     `);
+
+    // Forward-compatible column additions for existing local SQLite files
+    this.#ensureColumn("runs", "buyer_count", "INTEGER NOT NULL DEFAULT 100");
+    this.#ensureColumn("runs", "peak_concurrent_vms", "INTEGER NOT NULL DEFAULT 0");
+    this.#ensureColumn("runs", "segment_stats_json", "TEXT NOT NULL DEFAULT '[]'");
+    this.#ensureColumn("buyer_results", "short_role", "TEXT NOT NULL DEFAULT ''");
+  }
+
+  #ensureColumn(table: string, col: string, ddl: string): void {
+    const cols = this.#db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === col)) {
+      this.#db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${ddl}`);
+    }
   }
 
   ping(): boolean {
@@ -164,21 +183,23 @@ export class BuyerSwarmDB {
       this.#db
         .prepare(
           `INSERT INTO runs (
-            id, preset_id, parent_run_id, pitch_fix, input_kind, raw_input, target_label, target_url,
+            id, preset_id, parent_run_id, pitch_fix, buyer_count, input_kind, raw_input, target_label, target_url,
             price_label, reference_price_usd, scraped_context_json, model, status, execution_mode,
             parent_sandbox_id, scrape_ms, boot_ms, seed_ms, fork_ms, fork_batches_json,
-            eval_ms, synth_ms, cleanup_ms, total_ms, sandboxes_total, sandboxes_cleaned,
+            eval_ms, synth_ms, cleanup_ms, total_ms, sandboxes_total, sandboxes_cleaned, peak_concurrent_vms,
             would_buy_count, maybe_count, pass_count, would_buy_pct, avg_wtp_usd, min_wtp_usd, max_wtp_usd,
-            top_hook, top_dealbreaker, recommended_fix, ab_lift_json, cost_usd, prompt_tokens, completion_tokens,
-            legacy_est_s, legacy_est_cost_usd, error_message, demo_mode, created_at, finished_at
+            segment_stats_json, top_hook, top_dealbreaker, recommended_fix, ab_lift_json, cost_usd,
+            prompt_tokens, completion_tokens, legacy_est_s, legacy_est_cost_usd, error_message, demo_mode,
+            created_at, finished_at
           ) VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?, ?, ?,
             ?, ?, ?, ?, ?, ?, ?,
-            ?, ?, ?, ?, ?, ?
+            ?, ?, ?, ?, ?, ?,
+            ?, ?, ?, ?, ?, ?,
+            ?, ?
           )`,
         )
         .run(
@@ -186,6 +207,7 @@ export class BuyerSwarmDB {
           run.preset_id,
           run.parent_run_id,
           run.pitch_fix,
+          run.buyer_count,
           run.input_kind,
           run.raw_input,
           run.target_label,
@@ -208,6 +230,7 @@ export class BuyerSwarmDB {
           run.total_ms,
           run.sandboxes_total,
           run.sandboxes_cleaned,
+          run.peak_concurrent_vms,
           run.would_buy_count,
           run.maybe_count,
           run.pass_count,
@@ -215,6 +238,7 @@ export class BuyerSwarmDB {
           run.avg_wtp_usd,
           run.min_wtp_usd,
           run.max_wtp_usd,
+          JSON.stringify(run.segment_stats),
           run.top_hook,
           run.top_dealbreaker,
           run.recommended_fix,
@@ -232,12 +256,12 @@ export class BuyerSwarmDB {
 
       const insertBuyer = this.#db.prepare(
         `INSERT INTO buyer_results (
-          id, run_id, buyer_index, persona_id, name, monogram, role, context, segment,
+          id, run_id, buyer_index, persona_id, name, monogram, role, short_role, context, segment,
           avatar_shape, avatar_hue, sandbox_id, status, verdict, prev_verdict, flipped_direction,
           wtp_usd, prev_wtp_usd, reaction, bullets_json, dealbreaker, suggested_fix, vm_metrics_json,
           exec_ms, infer_ms, total_ms, prompt_tokens, completion_tokens, error_message, finished_at
         ) VALUES (
-          ?, ?, ?, ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?, ?
@@ -253,6 +277,7 @@ export class BuyerSwarmDB {
           b.name,
           b.monogram,
           b.role,
+          b.short_role,
           b.context,
           b.segment,
           b.avatar_shape,
@@ -289,7 +314,6 @@ export class BuyerSwarmDB {
   updateRun(runId: string, patch: Partial<Omit<RunRecord, "id" | "buyers" | "created_at">>): void {
     const sets: string[] = [];
     const values: Array<string | number | null> = [];
-
     const setCol = (col: string, val: string | number | null) => {
       sets.push(`${col} = ?`);
       values.push(val);
@@ -314,6 +338,7 @@ export class BuyerSwarmDB {
     if (patch.total_ms !== undefined) setCol("total_ms", patch.total_ms);
     if (patch.sandboxes_total !== undefined) setCol("sandboxes_total", patch.sandboxes_total);
     if (patch.sandboxes_cleaned !== undefined) setCol("sandboxes_cleaned", patch.sandboxes_cleaned);
+    if (patch.peak_concurrent_vms !== undefined) setCol("peak_concurrent_vms", patch.peak_concurrent_vms);
     if (patch.would_buy_count !== undefined) setCol("would_buy_count", patch.would_buy_count);
     if (patch.maybe_count !== undefined) setCol("maybe_count", patch.maybe_count);
     if (patch.pass_count !== undefined) setCol("pass_count", patch.pass_count);
@@ -321,6 +346,7 @@ export class BuyerSwarmDB {
     if (patch.avg_wtp_usd !== undefined) setCol("avg_wtp_usd", patch.avg_wtp_usd);
     if (patch.min_wtp_usd !== undefined) setCol("min_wtp_usd", patch.min_wtp_usd);
     if (patch.max_wtp_usd !== undefined) setCol("max_wtp_usd", patch.max_wtp_usd);
+    if (patch.segment_stats !== undefined) setCol("segment_stats_json", JSON.stringify(patch.segment_stats));
     if (patch.top_hook !== undefined) setCol("top_hook", patch.top_hook);
     if (patch.top_dealbreaker !== undefined) setCol("top_dealbreaker", patch.top_dealbreaker);
     if (patch.recommended_fix !== undefined) setCol("recommended_fix", patch.recommended_fix);
@@ -381,10 +407,10 @@ export class BuyerSwarmDB {
     const clamped = Math.min(100, Math.max(1, limit));
     const rows = this.#db
       .prepare(
-        `SELECT id, preset_id, parent_run_id, pitch_fix, input_kind, target_label, price_label,
+        `SELECT id, preset_id, parent_run_id, pitch_fix, buyer_count, input_kind, target_label, price_label,
                 status, execution_mode, would_buy_count, maybe_count, pass_count, would_buy_pct,
                 avg_wtp_usd, ab_lift_json, fork_ms, total_ms, cost_usd, sandboxes_total, sandboxes_cleaned,
-                created_at, finished_at
+                peak_concurrent_vms, created_at, finished_at
          FROM runs
          ORDER BY created_at DESC
          LIMIT ?`,
@@ -398,6 +424,7 @@ export class BuyerSwarmDB {
         preset_id: nullableStr(row.preset_id),
         parent_run_id: nullableStr(row.parent_run_id),
         pitch_fix: nullableStr(row.pitch_fix),
+        buyer_count: normalizeScale(Number(row.buyer_count ?? 100)),
         input_kind: String(row.input_kind) as InputKind,
         target_label: String(row.target_label),
         price_label: String(row.price_label),
@@ -414,6 +441,7 @@ export class BuyerSwarmDB {
         cost_usd: Number(row.cost_usd ?? 0),
         sandboxes_total: Number(row.sandboxes_total ?? 0),
         sandboxes_cleaned: Number(row.sandboxes_cleaned ?? 0),
+        peak_concurrent_vms: Number(row.peak_concurrent_vms ?? 0),
         created_at: String(row.created_at),
         finished_at: nullableStr(row.finished_at),
       };
@@ -431,6 +459,7 @@ export class BuyerSwarmDB {
       preset_id: nullableStr(row.preset_id),
       parent_run_id: nullableStr(row.parent_run_id),
       pitch_fix: nullableStr(row.pitch_fix),
+      buyer_count: normalizeScale(Number(row.buyer_count ?? buyerRows.length ?? 100)),
       input_kind: String(row.input_kind) as InputKind,
       raw_input: String(row.raw_input),
       target_label: String(row.target_label),
@@ -453,6 +482,7 @@ export class BuyerSwarmDB {
       total_ms: nullableNum(row.total_ms),
       sandboxes_total: Number(row.sandboxes_total ?? 0),
       sandboxes_cleaned: Number(row.sandboxes_cleaned ?? 0),
+      peak_concurrent_vms: Number(row.peak_concurrent_vms ?? 0),
       would_buy_count: Number(row.would_buy_count ?? 0),
       maybe_count: Number(row.maybe_count ?? 0),
       pass_count: Number(row.pass_count ?? 0),
@@ -460,6 +490,7 @@ export class BuyerSwarmDB {
       avg_wtp_usd: Number(row.avg_wtp_usd ?? 0),
       min_wtp_usd: Number(row.min_wtp_usd ?? 0),
       max_wtp_usd: Number(row.max_wtp_usd ?? 0),
+      segment_stats: safeJsonParse<SegmentPmfStat[]>(row.segment_stats_json, []),
       top_hook: nullableStr(row.top_hook),
       top_dealbreaker: nullableStr(row.top_dealbreaker),
       recommended_fix: nullableStr(row.recommended_fix),
@@ -467,8 +498,8 @@ export class BuyerSwarmDB {
       cost_usd: Number(row.cost_usd ?? 0),
       prompt_tokens: Number(row.prompt_tokens ?? 0),
       completion_tokens: Number(row.completion_tokens ?? 0),
-      legacy_est_s: Number(row.legacy_est_s ?? 95),
-      legacy_est_cost_usd: Number(row.legacy_est_cost_usd ?? 0.42),
+      legacy_est_s: Number(row.legacy_est_s ?? 390),
+      legacy_est_cost_usd: Number(row.legacy_est_cost_usd ?? 1.8),
       error_message: nullableStr(row.error_message),
       demo_mode: Number(row.demo_mode ?? 0) === 1,
       created_at: String(row.created_at),
@@ -478,6 +509,8 @@ export class BuyerSwarmDB {
   }
 
   #rowToBuyer(row: Record<string, unknown>): BuyerResultRecord {
+    const role = String(row.role);
+    const shortRole = String(row.short_role || "").trim() || role.split(/\s+/)[0];
     return {
       id: String(row.id),
       run_id: String(row.run_id),
@@ -485,7 +518,8 @@ export class BuyerSwarmDB {
       persona_id: String(row.persona_id),
       name: String(row.name),
       monogram: String(row.monogram),
-      role: String(row.role),
+      role,
+      short_role: shortRole,
       context: String(row.context),
       segment: String(row.segment) as BuyerSegment,
       avatar_shape: String(row.avatar_shape) as BuyerResultRecord["avatar_shape"],
@@ -511,6 +545,11 @@ export class BuyerSwarmDB {
       finished_at: nullableStr(row.finished_at),
     };
   }
+}
+
+function normalizeScale(raw: number): BuyerScale {
+  if (raw === 50 || raw === 200) return raw;
+  return 100;
 }
 
 function nullableStr(val: unknown): string | null {

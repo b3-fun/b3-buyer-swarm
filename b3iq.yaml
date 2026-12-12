@@ -1,6 +1,6 @@
 version: 1
 name: buyer-swarm
-description: 24 live AI customers in 25 isolated Firecracker microVMs stress-test any startup URL or pitch in ~7 seconds with live A/B pitch re-testing on B3IQ.
+description: 100 live AI customers (or 200 Mega mode) in 101–201 isolated Firecracker microVMs stress-test any startup URL or pitch in ~6 seconds with live A/B pitch re-testing on B3IQ.
 
 infer:
   models:
@@ -15,7 +15,7 @@ sandboxes:
 
 services:
   - name: buyer-swarm
-    description: Buyer Swarm studio UI, live 24-agent SSE stream, Firecracker 1->24 microVM fork orchestrator, Vision scraper, and SQLite history store.
+    description: Buyer Swarm 10x10 Stadium UI, live 100/200-agent SSE stream, pipelined Firecracker microVM wave fork orchestrator, Vision scraper, and SQLite history store.
     build:
       template: base
       lockfiles: [package.json, package-lock.json]
@@ -54,7 +54,7 @@ services:
 
 evals:
   - name: buyer-swarm-smoke
-    description: Verifies 24-persona registry, input URL vs pitch classification, price extraction, A/B lift delta math, and semaphore cap.
+    description: Verifies 200-persona registry across 10 segments, URL vs pitch classification, price extraction, A/B lift delta math, and semaphore cap.
     service: buyer-swarm
     cases: evals/cases.jsonl
     call:

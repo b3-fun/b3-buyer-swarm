@@ -10,7 +10,7 @@ import type {
   SandboxInfo,
   VisionScrapeResult,
 } from "./b3iq.ts";
-import { BUYER_PERSONAS } from "./personas.ts";
+import { ALL_200_PERSONAS } from "./personas.ts";
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -26,11 +26,13 @@ export interface DemoClientOptions {
 
 /**
  * Deterministic offline simulator for local tests and `DEMO_MODE=1`.
- * Mirrors the exact 1 parent + 3x fork(8) = 25 VM lifecycle and compact buyer JSON outputs.
+ * Mirrors pipelined 10-VM COW fork waves (<=21 peak active VMs) across 50/100/200 buyers.
  */
 export class DemoB3IQClient implements B3IQClient {
   readonly fast: boolean;
   readonly activeSandboxes = new Set<string>();
+  peakActiveSandboxes = 0;
+  totalSandboxesCreated = 0;
   maxConcurrentInfer = 0;
   #currentInfer = 0;
 
@@ -38,39 +40,38 @@ export class DemoB3IQClient implements B3IQClient {
     this.fast = options.fast ?? false;
   }
 
+  #trackAdd(id: string): void {
+    this.activeSandboxes.add(id);
+    this.totalSandboxesCreated += 1;
+    if (this.activeSandboxes.size > this.peakActiveSandboxes) {
+      this.peakActiveSandboxes = this.activeSandboxes.size;
+    }
+  }
+
   async visionScrape(url: string): Promise<VisionScrapeResult> {
-    if (!this.fast) await delay(160);
+    if (!this.fast) await delay(90);
     const domain = url.replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
     if (domain.includes("linear")) {
       return {
         url,
         title: "Linear — Plan and build products",
         markdown:
-          "# Linear is a purpose-built tool for planning and building products.\nStreamline issues, projects, and product roadmaps. Free tier available. Basic plan $10/user/mo. Business $16/user/mo. Enterprise with SAML SSO.",
-        duration_ms: 290,
-      };
-    }
-    if (domain.includes("stripe")) {
-      return {
-        url,
-        title: "Stripe — Financial Infrastructure to Grow Your Revenue",
-        markdown:
-          "# Financial infrastructure to grow your revenue.\nAccept payments, automate billing, and run global marketplaces. Transparent pricing starting at 2.9% + 30c per card charge. Custom enterprise volume discounts.",
-        duration_ms: 310,
+          "# Linear is a purpose-built tool for planning and building products.\nIssue tracking, product roadmaps, and sprint cycles for modern teams. Basic plan $10/user/mo. Business $16/user/mo.",
+        duration_ms: 140,
       };
     }
     return {
       url,
       title: `${domain} — Modern Software Platform`,
       markdown: `# ${domain}\nFast team workflow software with collaborative editing, APIs, and self-serve pricing starting at $19/mo.`,
-      duration_ms: 280,
+      duration_ms: 150,
     };
   }
 
   async createSandbox(params: CreateSandboxParams): Promise<{ sandbox: SandboxInfo; duration_ms: number }> {
-    if (!this.fast) await delay(45);
+    if (!this.fast) await delay(30);
     const id = fakeSandboxId("sbx_parent");
-    this.activeSandboxes.add(id);
+    this.#trackAdd(id);
     return {
       sandbox: {
         id,
@@ -78,12 +79,12 @@ export class DemoB3IQClient implements B3IQClient {
         forkable: params.forkable ?? true,
         metadata: params.metadata ?? null,
       },
-      duration_ms: 38.4,
+      duration_ms: 24.5,
     };
   }
 
   async writeFile(): Promise<void> {
-    if (!this.fast) await delay(15);
+    if (!this.fast) await delay(10);
   }
 
   async forkSandbox(
@@ -91,26 +92,27 @@ export class DemoB3IQClient implements B3IQClient {
     count: number,
     metadata?: Record<string, string>,
   ): Promise<ForkSandboxResult> {
-    if (!this.fast) await delay(110 + Math.floor(Math.random() * 60));
+    if (!this.fast) await delay(85 + Math.floor(Math.random() * 45));
     const sandboxes: SandboxInfo[] = [];
     for (let i = 0; i < count; i += 1) {
       const id = fakeSandboxId("sbx_buyer");
-      this.activeSandboxes.add(id);
+      this.#trackAdd(id);
       sandboxes.push({ id, status: "running", metadata: metadata ?? null });
     }
     return {
       sandboxes,
       server_timing: [
-        { name: "snapshot", dur_ms: 22.1 },
-        { name: "cow_clone", dur_ms: 48.5 },
-        { name: "vm_resume", dur_ms: 54.2 },
+        { name: "pause", dur_ms: 0.3 },
+        { name: "copy", dur_ms: 68.4 },
+        { name: "start", dur_ms: 54.1 },
+        { name: "total", dur_ms: 124.2 },
       ],
-      duration_ms: 142.6,
+      duration_ms: 132.5,
     };
   }
 
   async execCommand(sandboxId: string, cmd: string[], _options: ExecCommandOptions): Promise<ExecCommandResult> {
-    if (!this.fast) await delay(35 + Math.floor(Math.random() * 45));
+    if (!this.fast) await delay(20 + Math.floor(Math.random() * 25));
     const idx = Number.parseInt(cmd[2] ?? "0", 10) || 0;
     const budget = Number.parseFloat(cmd[3] ?? "50") || 50;
     const sensitivity = Number.parseFloat(cmd[4] ?? "0.5") || 0.5;
@@ -121,7 +123,9 @@ export class DemoB3IQClient implements B3IQClient {
     const steepness = 2.4 + sensitivity * 3.8;
     const ratio = refPrice / effBudget;
     const roi = Math.round(Math.min(99, Math.max(8, 100 / (1 + Math.exp(steepness * (ratio - 0.82))))) * 10) / 10;
-    const payback = Math.round(Math.max(0.5, Math.min(20, (refPrice * (1.2 + sensitivity)) / Math.max(6, effBudget * 0.45))) * 10) / 10;
+    const payback =
+      Math.round(Math.max(0.5, Math.min(20, (refPrice * (1.2 + sensitivity)) / Math.max(6, effBudget * 0.45))) * 10) /
+      10;
     const elasticity = [0.5, 0.75, 1.0, 1.5, 2.0].map((m) => {
       const p = Math.max(5, Math.round(refPrice * m));
       const r = p / effBudget;
@@ -145,13 +149,13 @@ export class DemoB3IQClient implements B3IQClient {
       timed_out: false,
       stdout: `BUYER_VM_JSON:${JSON.stringify(payload)}\n`,
       stderr: "",
-      duration_ms: 48.2,
+      duration_ms: 34.8,
     };
   }
 
   async deleteSandbox(sandboxId: string): Promise<void> {
     this.activeSandboxes.delete(sandboxId);
-    if (!this.fast) await delay(10);
+    if (!this.fast) await delay(4);
   }
 
   async chatCompletion(params: ChatCompletionParams): Promise<ChatCompletionResult> {
@@ -160,16 +164,16 @@ export class DemoB3IQClient implements B3IQClient {
       this.maxConcurrentInfer = this.#currentInfer;
     }
     try {
-      if (!this.fast) await delay(140 + Math.floor(Math.random() * 220));
+      if (!this.fast) await delay(45 + Math.floor(Math.random() * 75));
       const userPrompt = params.messages.map((m) => m.content).join("\n");
 
       if (userPrompt.includes("DISTILL_SITE")) {
         return {
           content:
-            "Linear is a keyboard-fast issue tracking and product planning workspace built for modern software teams. It unifies project roadmaps, sprint cycles, GitHub sync, and automated triage starting at $10/user/mo.",
-          duration_ms: 120,
-          prompt_tokens: 140,
-          completion_tokens: 42,
+            "Linear is a keyboard-fast issue tracking and product planning workspace built for software teams. It unifies sprint cycles, roadmaps, and GitHub triage starting at $10/user/mo.",
+          duration_ms: 95,
+          prompt_tokens: 135,
+          completion_tokens: 38,
           model: params.model,
         };
       }
@@ -183,63 +187,68 @@ export class DemoB3IQClient implements B3IQClient {
         return {
           content: JSON.stringify({
             top_hook: isRetest
-              ? "Fast self-serve trial plus clear starter pricing won over skeptics"
-              : "Keyboard-fast workflow with immediate time savings over legacy incumbents",
+              ? "SOC-2 + SAML SSO and free solo plan unlocked enterprise and indie buyers"
+              : "Engineering, founders, and product teams love the fast keyboard-first workflow",
             top_dealbreaker: isRetest
-              ? "Enterprise procurement still wants multi-year volume discounts"
-              : "Missing SOC-2 compliance proof, free trial clarity, and solo starter pricing",
+              ? "Per-user pricing still pinches large agencies and non-tech SMBs"
+              : "Missing SOC-2 compliance proof, SAML SSO, and free viewer seats",
             recommended_fix:
-              "Add SOC-2 Type II badge, 14-day no-card free trial, and a $15/mo solo starter tier",
+              "Publish SOC-2 Type II + SAML SSO on starter plans, 14-day free trial, and free guest seats",
           }),
-          duration_ms: 195,
-          prompt_tokens: 180,
-          completion_tokens: 58,
+          duration_ms: 145,
+          prompt_tokens: 210,
+          completion_tokens: 55,
           model: params.model,
         };
       }
 
       const idxMatch = /BUYER_INDEX:(\d+)/.exec(userPrompt);
       const buyerIdx = idxMatch ? Number.parseInt(idxMatch[1], 10) : 0;
-      const persona = BUYER_PERSONAS[buyerIdx] ?? BUYER_PERSONAS[0];
+      const persona = ALL_200_PERSONAS[buyerIdx % ALL_200_PERSONAS.length];
 
-      // Deterministic split: ~46% buy baseline (11/24), ~79% buy after fix (19/24)
+      // Realistic segment-differentiated distribution so 10-segment PMF chart shines!
+      const segIdx = Math.floor((buyerIdx % 100) / 10);
+      const slot = buyerIdx % 10;
+      const baseBuyThresholds = [3, 4, 8, 3, 9, 8, 5, 2, 5, 1]; // per-segment buy count out of 10
+      const fixBuyThresholds = [7, 7, 9, 8, 9, 9, 8, 4, 7, 2]; // +22 pts lift on retest!
+      const threshold = isRetest ? fixBuyThresholds[segIdx] : baseBuyThresholds[segIdx];
+
       let verdict: "buy" | "maybe" | "pass";
-      if (isRetest) {
-        verdict = buyerIdx % 5 === 4 ? "maybe" : buyerIdx === 21 ? "pass" : "buy";
-      } else {
-        if (buyerIdx % 2 === 0 && buyerIdx < 22) verdict = "buy";
-        else if (buyerIdx % 3 === 1) verdict = "maybe";
-        else verdict = "pass";
-      }
+      if (slot < threshold) verdict = "buy";
+      else if (slot < Math.min(10, threshold + 3)) verdict = "maybe";
+      else verdict = "pass";
 
-      const baseWtp = Math.max(9, Math.round(persona.budget_monthly_usd * (verdict === "buy" ? 0.62 : verdict === "maybe" ? 0.4 : 0.2)));
-      const wtp = isRetest ? Math.round(baseWtp * 1.18) : baseWtp;
+      const baseWtp = Math.max(
+        10,
+        Math.round(persona.budget_monthly_usd * (verdict === "buy" ? 0.58 : verdict === "maybe" ? 0.36 : 0.16)),
+      );
+      const wtp = isRetest ? Math.round(baseWtp * 1.15) : baseWtp;
 
       const reaction =
         verdict === "buy"
           ? isRetest
-            ? `That fix solves my blocker — I would put this on the company card at $${wtp}/mo.`
-            : `Clear ROI for ${persona.role.toLowerCase()} workflows; I would pay $${wtp}/mo today.`
+            ? `That fix solves my blocker — ready to roll out at $${wtp}/mo.`
+            : `Clean fit for ${persona.short_role} work; worth $${wtp}/mo today.`
           : verdict === "maybe"
-            ? `Strong hook, but I need a 14-day trial and clear security proof before paying.`
-            : `Too steep for what it replaces; ${persona.red_flags[0].toLowerCase()} kills the deal.`;
+            ? `Strong workflow, but I need ${persona.priorities[0].toLowerCase()} first.`
+            : `${persona.red_flags[0]} keeps me from paying right now.`;
 
       return {
         content: JSON.stringify({
           v: verdict,
-          w: wtp,
+          w: verdict === "pass" ? 0 : wtp,
           r: reaction,
           b: [
-            `Fits ${persona.priorities[0].toLowerCase()} cleanly`,
-            verdict === "buy" ? `Payback under 30 days at $${wtp}/mo` : `Watch out for ${persona.red_flags[0].toLowerCase()}`,
-            `Decision maker priority: ${persona.priorities[1]}`,
+            `Matches ${persona.priorities[0].toLowerCase()}`,
+            verdict === "buy" ? `Fast payback at $${wtp}/mo` : `Blocked by ${persona.red_flags[0].toLowerCase()}`,
+            `Prioritizes ${persona.priorities[1].toLowerCase()}`,
           ],
           d: verdict === "buy" ? "None" : persona.red_flags[0],
-          f: `Publish ${persona.priorities[0].toLowerCase()} and a transparent starter plan`,
+          f: `Add ${persona.priorities[0].toLowerCase()} and starter trial`,
         }),
-        duration_ms: 220,
-        prompt_tokens: 215,
-        completion_tokens: 82,
+        duration_ms: 88,
+        prompt_tokens: 185,
+        completion_tokens: 68,
         model: params.model,
       };
     } finally {

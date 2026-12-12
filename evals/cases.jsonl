@@ -1,5 +1,5 @@
-{"input":{"case":"personas"},"expected":{"contains":"24 personas"}}
+{"input":{"case":"personas"},"expected":{"contains":"200 personas"}}
 {"input":{"case":"url_classify","text":"linear.app"},"expected":{"contains":"url:https://linear.app"}}
 {"input":{"case":"pitch_price","text":"AI personal chef that plans groceries & recipes for $29/mo"},"expected":{"contains":"pitch:$29"}}
-{"input":{"case":"ab_delta"},"expected":{"contains":"+33 pts"}}
+{"input":{"case":"ab_delta"},"expected":{"contains":"+22 pts"}}
 {"input":{"case":"semaphore"},"expected":{"contains":"max=16"}}

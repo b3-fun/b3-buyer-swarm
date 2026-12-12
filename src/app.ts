@@ -5,17 +5,27 @@ import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { AppConfig } from "./config.ts";
 import type { BuyerSwarmDB } from "./db.ts";
-import { BUYER_PERSONAS, LEGACY_STACK_BASELINE, PRESET_TARGETS } from "./personas.ts";
+import {
+  ALL_200_PERSONAS,
+  BUYER_PERSONAS_100,
+  DEFAULT_BUYER_COUNT,
+  PRESET_TARGETS,
+  SEGMENT_ORDER,
+  SEGMENT_SHORT_LABELS,
+  SUPPORTED_BUYER_SCALES,
+  getLegacyStackBaseline,
+  selectPersonasForScale,
+} from "./personas.ts";
 import {
   AsyncSemaphore,
   classifyTargetInput,
   computeAbLift,
 } from "./swarm.ts";
 import type { BuyerSwarmEngine } from "./swarm.ts";
-import type { BuyerResultRecord, CreateRunInput, RunEvent } from "./types.ts";
+import type { BuyerResultRecord, BuyerScale, CreateRunInput, RunEvent } from "./types.ts";
 
 const PUBLIC_DIR = fileURLToPath(new URL("../public", import.meta.url));
-const APP_VERSION = "1.0.0";
+const APP_VERSION = "2.0.0";
 
 const STATIC_FILES: Record<string, { file: string; contentType: string; binary?: boolean }> = {
   "/": { file: "index.html", contentType: "text/html; charset=utf-8" },
@@ -54,6 +64,8 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
         model: config.model,
         api_url: config.b3iqApiUrl,
         demo_mode: config.demoMode,
+        default_buyer_count: DEFAULT_BUYER_COUNT,
+        supported_scales: SUPPORTED_BUYER_SCALES,
         infer_concurrency: config.inferConcurrency,
         active_vms: engine.activeSandboxCount,
         running_runs: engine.runningCount,
@@ -66,8 +78,15 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
   app.get("/api/presets", (c) => {
     return c.json({
       presets: PRESET_TARGETS,
-      personas: BUYER_PERSONAS,
-      legacy_baseline: LEGACY_STACK_BASELINE,
+      default_scale: DEFAULT_BUYER_COUNT,
+      scales: SUPPORTED_BUYER_SCALES,
+      segments: SEGMENT_ORDER.map((s) => ({ segment: s, short_label: SEGMENT_SHORT_LABELS[s] })),
+      personas: BUYER_PERSONAS_100,
+      legacy_baselines: {
+        50: getLegacyStackBaseline(50),
+        100: getLegacyStackBaseline(100),
+        200: getLegacyStackBaseline(200),
+      },
     });
   });
 
@@ -120,11 +139,16 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
       );
     }
 
-    const rawPrice = typeof body.price_usd === "number" && body.price_usd > 0 ? body.price_usd : parentRun.reference_price_usd;
+    const rawPrice =
+      typeof body.price_usd === "number" && body.price_usd > 0 ? body.price_usd : parentRun.reference_price_usd;
     const { run } = engine.launchRun({
       input: parentRun.raw_input,
+      buyer_count: parentRun.buyer_count,
       price_usd: rawPrice,
-      price_label: typeof body.price_label === "string" && body.price_label.trim() ? body.price_label.trim() : parentRun.price_label,
+      price_label:
+        typeof body.price_label === "string" && body.price_label.trim()
+          ? body.price_label.trim()
+          : parentRun.price_label,
       preset_id: parentRun.preset_id,
       parent_run_id: parentRun.id,
       pitch_fix: pitchFix,
@@ -229,10 +253,11 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
     const evalCase = String(inputObj.case ?? "personas");
 
     if (evalCase === "personas") {
-      const segments = new Set(BUYER_PERSONAS.map((p) => p.segment));
+      const segments = new Set(ALL_200_PERSONAS.map((p) => p.segment));
+      const p100 = selectPersonasForScale(100);
       return c.json({
-        ok: BUYER_PERSONAS.length === 24 && segments.size === 6,
-        summary: `${BUYER_PERSONAS.length} personas across ${segments.size} segments`,
+        ok: ALL_200_PERSONAS.length === 200 && p100.length === 100 && segments.size === 10,
+        summary: `${ALL_200_PERSONAS.length} personas (100 default) across ${segments.size} segments`,
       });
     }
 
@@ -255,7 +280,7 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
     }
 
     if (evalCase === "ab_delta") {
-      const fakeBuyers: BuyerResultRecord[] = BUYER_PERSONAS.map((p, idx) => ({
+      const fakeBuyers: BuyerResultRecord[] = BUYER_PERSONAS_100.map((p, idx) => ({
         id: `b_${idx}`,
         run_id: "r2",
         buyer_index: idx,
@@ -263,15 +288,16 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
         name: p.name,
         monogram: p.monogram,
         role: p.role,
+        short_role: p.short_role,
         context: p.context,
         segment: p.segment,
         avatar_shape: p.avatar_shape,
         avatar_hue: p.avatar_hue,
         sandbox_id: null,
         status: "done",
-        verdict: idx < 19 ? "buy" : "maybe",
-        prev_verdict: idx < 11 ? "buy" : "pass",
-        flipped_direction: idx >= 11 && idx < 19 ? "upgraded_to_buy" : "unchanged",
+        verdict: idx < 66 ? "buy" : "maybe",
+        prev_verdict: idx < 44 ? "buy" : "pass",
+        flipped_direction: idx >= 44 && idx < 66 ? "upgraded_to_buy" : "unchanged",
         wtp_usd: 45,
         prev_wtp_usd: 34,
         reaction: "Good",
@@ -280,20 +306,20 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
         suggested_fix: "",
         vm_metrics: null,
         exec_ms: 40,
-        infer_ms: 800,
-        total_ms: 900,
+        infer_ms: 420,
+        total_ms: 500,
         prompt_tokens: 180,
-        completion_tokens: 70,
+        completion_tokens: 68,
         error_message: null,
         finished_at: null,
       }));
       const lift = computeAbLift(
-        { id: "r1", would_buy_pct: 46, would_buy_count: 11, avg_wtp_usd: 34 },
+        { id: "r1", would_buy_pct: 44, would_buy_count: 44, avg_wtp_usd: 34 },
         fakeBuyers,
         "Add SOC-2 + 14-day free trial",
       );
       return c.json({
-        ok: lift.delta_pts === 33 && lift.flipped_to_buy_ids.length === 8,
+        ok: lift.delta_pts === 22 && lift.flipped_to_buy_ids.length === 22,
         summary: `${lift.baseline_would_buy_pct}% -> ${lift.new_would_buy_pct}% (+${lift.delta_pts} pts)`,
       });
     }
@@ -309,7 +335,6 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
     return c.json({ ok: false, summary: `Unknown eval case: ${evalCase}` }, 400);
   });
 
-  // Static assets
   for (const [routePath, meta] of Object.entries(STATIC_FILES)) {
     app.get(routePath, (c) => {
       const fullPath = path.join(PUBLIC_DIR, meta.file);
@@ -348,6 +373,15 @@ function validateRunInput(
     return { ok: false, error: "Input must be 500 characters or fewer" };
   }
 
+  let buyerCount: BuyerScale = DEFAULT_BUYER_COUNT;
+  if (body.buyer_count !== undefined && body.buyer_count !== null && body.buyer_count !== "") {
+    const parsedCount = Number(body.buyer_count);
+    if (parsedCount !== 50 && parsedCount !== 100 && parsedCount !== 200) {
+      return { ok: false, error: "buyer_count must be 50, 100, or 200" };
+    }
+    buyerCount = parsedCount;
+  }
+
   let priceUsd: number | null = null;
   if (body.price_usd !== undefined && body.price_usd !== null && body.price_usd !== "") {
     const parsed = Number(body.price_usd);
@@ -366,6 +400,7 @@ function validateRunInput(
     ok: true,
     value: {
       input: rawInput,
+      buyer_count: buyerCount,
       price_usd: priceUsd,
       price_label: priceLabel,
       preset_id: presetId,

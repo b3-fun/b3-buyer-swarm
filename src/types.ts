@@ -1,12 +1,18 @@
 export type BuyerVerdict = "buy" | "maybe" | "pass";
 
+export type BuyerScale = 50 | 100 | 200;
+
 export type BuyerSegment =
-  | "Enterprise"
-  | "Mid-Market"
-  | "Startup"
-  | "SMB / Solo"
-  | "Prosumer"
-  | "Consumer";
+  | "Enterprise Execs"
+  | "Finance & CFOs"
+  | "Engineering"
+  | "Security & IT"
+  | "Startup Founders"
+  | "Product & Design"
+  | "Agencies"
+  | "SMB Owners"
+  | "Creators & Solo"
+  | "Everyday Consumers";
 
 export type RunStatus = "queued" | "booting" | "forking" | "evaluating" | "synthesizing" | "completed" | "failed";
 
@@ -27,18 +33,31 @@ export interface ForkBatchTelemetry {
   server_timing: ServerTimingPhase[];
 }
 
+export interface SegmentPmfStat {
+  segment: BuyerSegment;
+  short_label: string;
+  total: number;
+  buy: number;
+  maybe: number;
+  pass: number;
+  buy_pct: number;
+  avg_wtp_usd: number;
+  flipped_to_buy: number;
+}
+
 export interface BuyerPersona {
   index: number;
   id: string;
   name: string;
   monogram: string;
   role: string;
+  short_role: string;
   context: string;
   segment: BuyerSegment;
   avatar_shape: "hex" | "diamond" | "rings" | "grid" | "split" | "orbit";
   avatar_hue: string;
   budget_monthly_usd: number;
-  price_sensitivity: number; // 0.2 (price insensitive) -> 0.95 (very price sensitive)
+  price_sensitivity: number;
   priorities: string[];
   red_flags: string[];
   voice_hint: string;
@@ -46,7 +65,7 @@ export interface BuyerPersona {
 
 export interface PriceElasticityPoint {
   price_usd: number;
-  buy_probability: number; // 0..100
+  buy_probability: number;
 }
 
 export interface BuyerVmMetrics {
@@ -66,6 +85,7 @@ export interface BuyerResultRecord {
   name: string;
   monogram: string;
   role: string;
+  short_role: string;
   context: string;
   segment: BuyerSegment;
   avatar_shape: BuyerPersona["avatar_shape"];
@@ -125,6 +145,7 @@ export interface RunRecord {
   preset_id: string | null;
   parent_run_id: string | null;
   pitch_fix: string | null;
+  buyer_count: BuyerScale;
   input_kind: InputKind;
   raw_input: string;
   target_label: string;
@@ -147,6 +168,7 @@ export interface RunRecord {
   total_ms: number | null;
   sandboxes_total: number;
   sandboxes_cleaned: number;
+  peak_concurrent_vms: number;
   would_buy_count: number;
   maybe_count: number;
   pass_count: number;
@@ -154,6 +176,7 @@ export interface RunRecord {
   avg_wtp_usd: number;
   min_wtp_usd: number;
   max_wtp_usd: number;
+  segment_stats: SegmentPmfStat[];
   top_hook: string | null;
   top_dealbreaker: string | null;
   recommended_fix: string | null;
@@ -175,6 +198,7 @@ export interface RunSummary {
   preset_id: string | null;
   parent_run_id: string | null;
   pitch_fix: string | null;
+  buyer_count: BuyerScale;
   input_kind: InputKind;
   target_label: string;
   price_label: string;
@@ -191,12 +215,14 @@ export interface RunSummary {
   cost_usd: number;
   sandboxes_total: number;
   sandboxes_cleaned: number;
+  peak_concurrent_vms: number;
   created_at: string;
   finished_at: string | null;
 }
 
 export interface CreateRunInput {
   input: string;
+  buyer_count?: BuyerScale | null;
   price_usd?: number | null;
   price_label?: string | null;
   preset_id?: string | null;
@@ -218,6 +244,7 @@ export type RunEventType =
   | "snapshot"
   | "scrape_done"
   | "parent_booted"
+  | "wave_forked"
   | "fork_complete"
   | "buyer_done"
   | "synthesis_done"
