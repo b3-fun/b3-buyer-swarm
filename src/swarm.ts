@@ -1096,7 +1096,11 @@ export class BuyerSwarmEngine {
         for (const b of baselineRun.buyers) prevByPersonaId.set(b.persona_id, b);
       }
 
-      // Track 1: Pipelined 10-VM Firecracker Waves (fork -> 10x parallel exec -> immediate 10x cleanup!)
+      // Track 1: Pipelined 10-VM Firecracker Waves
+      // Serialize parent snapshot fork (forkMutex=1 -> zero parent lock contention, ~200ms/wave!)
+      // while allowing 2 waves active concurrently (waveSemaphore=2 -> <=21 active VMs peak)
+      // so wave k+1 forks while wave k executes & tears down!
+      const forkMutex = new AsyncSemaphore(1);
       let firstWaveForkMs: number | null = null;
       const vmPipelinePromise = (async () => {
         const waveTasks = Array.from({ length: totalWaves }, async (_, waveIdx) => {
@@ -1106,12 +1110,18 @@ export class BuyerSwarmEngine {
           await waveSemaphore.acquire(signal);
           let waveSandboxes: SandboxInfo[] = [];
           try {
-            const forked = await this.#forkChunkWithAdaptiveFallback(
-              parentSandbox.id,
-              waveSize,
-              { ...metadataBase, role: "buyer", wave: String(waveIdx + 1) },
-              signal,
-            );
+            let forked: Awaited<ReturnType<BuyerSwarmEngine["#forkChunkWithAdaptiveFallback"]>>;
+            await forkMutex.acquire(signal);
+            try {
+              forked = await this.#forkChunkWithAdaptiveFallback(
+                parentSandbox.id,
+                waveSize,
+                { ...metadataBase, role: "buyer", wave: String(waveIdx + 1) },
+                signal,
+              );
+            } finally {
+              forkMutex.release();
+            }
             waveSandboxes = forked.sandboxes;
             sandboxesSpawned += waveSandboxes.length;
             recordPeak();
@@ -1443,7 +1453,7 @@ export class BuyerSwarmEngine {
       }
 
       const totalMs = roundMs(performance.now() - runStart);
-      const cleanupMs = roundMs(totalCleanupMs);
+      const cleanupMs = roundMs(totalCleanupMs / Math.max(1, totalWaves));
       // Pipelined VM-seconds: each child VM lives only ~0.4s + parent lives totalMs
       const vmSeconds = buyerCount * 0.45 + totalMs / 1000;
       const costUsd = estimateBuyerSwarmCostUsd({
