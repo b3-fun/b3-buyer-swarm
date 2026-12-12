@@ -861,6 +861,7 @@ export class BuyerSwarmEngine {
     count: number,
     metadata: Record<string, string>,
     signal: AbortSignal,
+    depth = 0,
   ): Promise<ForkChunkOutcome> {
     try {
       const res = await this.#b3iq.forkSandbox(parentId, count, metadata, signal);
@@ -869,33 +870,52 @@ export class BuyerSwarmEngine {
         sandboxes: res.sandboxes,
         duration_ms: res.duration_ms,
         server_timing: res.server_timing,
-        usedFallback: false,
+        usedFallback: depth > 0,
       };
     } catch (err) {
-      // Adaptive split on transient 409 lock or 429 org slot cap — zero leaked VMs!
       if (err instanceof B3IQError && (err.status === 429 || err.status === 409 || err.status === 503)) {
-        if (count > 2) {
+        if (count > 1) {
           const half = Math.ceil(count / 2);
-          await new Promise((r) => setTimeout(r, 120));
-          const left = await this.#forkChunkWithAdaptiveFallback(parentId, half, metadata, signal);
-          const right = await this.#forkChunkWithAdaptiveFallback(parentId, count - half, metadata, signal);
-          return {
-            sandboxes: [...left.sandboxes, ...right.sandboxes],
-            duration_ms: roundMs(left.duration_ms + right.duration_ms),
-            server_timing: left.server_timing.length ? left.server_timing : right.server_timing,
-            usedFallback: true,
-          };
+          await new Promise((r) => setTimeout(r, 200 + depth * 150));
+          const left = await this.#forkChunkWithAdaptiveFallback(parentId, half, metadata, signal, depth + 1);
+          try {
+            const right = await this.#forkChunkWithAdaptiveFallback(parentId, count - half, metadata, signal, depth + 1);
+            return {
+              sandboxes: [...left.sandboxes, ...right.sandboxes],
+              duration_ms: roundMs(left.duration_ms + right.duration_ms),
+              server_timing: left.server_timing.length ? left.server_timing : right.server_timing,
+              usedFallback: true,
+            };
+          } catch (rightErr) {
+            // Never leak left-branch sandboxes if right-branch fails
+            await Promise.allSettled(
+              left.sandboxes.map(async (sbx) => {
+                try {
+                  await this.#b3iq.deleteSandbox(sbx.id);
+                } finally {
+                  this.#activeSandboxes.delete(sbx.id);
+                }
+              }),
+            );
+            throw rightErr;
+          }
         }
-        // Final retry for small chunk
-        await new Promise((r) => setTimeout(r, 320));
-        const retryRes = await this.#b3iq.forkSandbox(parentId, count, metadata, signal);
-        for (const sbx of retryRes.sandboxes) this.#activeSandboxes.add(sbx.id);
-        return {
-          sandboxes: retryRes.sandboxes,
-          duration_ms: retryRes.duration_ms,
-          server_timing: retryRes.server_timing,
-          usedFallback: true,
-        };
+        // Retry single-VM fork up to 3 times with short backoff for transient org bursts
+        for (let retry = 1; retry <= 3; retry += 1) {
+          await new Promise((r) => setTimeout(r, 450 * retry));
+          try {
+            const retryRes = await this.#b3iq.forkSandbox(parentId, 1, metadata, signal);
+            for (const sbx of retryRes.sandboxes) this.#activeSandboxes.add(sbx.id);
+            return {
+              sandboxes: retryRes.sandboxes,
+              duration_ms: retryRes.duration_ms,
+              server_timing: retryRes.server_timing,
+              usedFallback: true,
+            };
+          } catch (retryErr) {
+            if (retry === 3) throw retryErr;
+          }
+        }
       }
       throw err;
     }
