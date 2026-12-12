@@ -456,13 +456,16 @@
 }
 
 .pmf-track {
+  display: block;
   height: 6px;
+  width: 100%;
   border-radius: 999px;
   background: var(--app-track);
   overflow: hidden;
 }
 
 .pmf-fill {
+  display: block;
   height: 100%;
   border-radius: 999px;
   background: var(--bs-buy);
@@ -966,8 +969,8 @@
 .quote-feed {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  max-height: 416px;
+  gap: 7px;
+  max-height: 418px;
   overflow-y: auto;
   padding-right: 1px;
 }
@@ -976,7 +979,9 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding: 7px 9px;
+  padding: 8px 9px;
+  min-height: 63px;
+  justify-content: center;
   border: 0;
   border-radius: 8px;
   text-align: left;
