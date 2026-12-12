@@ -1,73 +1,99 @@
-# Buyer Swarm (`b3-buyer-swarm`)
+<p align="center">
+  <img src="./assets/hero-banner.png" alt="Buyer Swarm on B3IQ" width="880" />
+</p>
 
-100 live AI customers (or 200 in Mega mode) in 101–201 isolated Firecracker microVMs stress-test any startup URL or 1-sentence pitch in ~11 seconds for under 1 cent on B3IQ. Paste a domain like `linear.app` or a product pitch with a price, watch a 10×10 stadium of buyers across 10 real market segments erupt live via SSE, edit the pitch to fix the #1 dealbreaker, and measure live A/B conversion lift in one click — zero external API keys, one `b3iq.yaml`.
+<p align="center">
+  <a href="https://b3iq.org/deploy?repo=https://github.com/b3-fun/b3-buyer-swarm">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./assets/deploy-on-b3iq-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="./assets/deploy-on-b3iq-light.svg">
+      <img alt="Deploy on B3IQ" src="./assets/deploy-on-b3iq-dark.svg" height="38">
+    </picture>
+  </a>&nbsp;&nbsp;
+  <a href="https://buyer-swarm.b3iq.app">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./assets/try-live-demo-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="./assets/try-live-demo-light.svg">
+      <img alt="Try Live Demo" src="./assets/try-live-demo-dark.svg" height="38">
+    </picture>
+  </a>
+</p>
 
-**Live demo:** [https://buyer-swarm.b3iq.app](https://buyer-swarm.b3iq.app)
+<p align="center">
+  <a href="https://buyer-swarm.b3iq.app"><b>Live App</b></a> &middot;
+  <a href="#live-walkthrough">Demo</a> &middot;
+  <a href="#architecture">Architecture</a> &middot;
+  <a href="#b3iq-vs-diy-stack">B3IQ vs. DIY</a> &middot;
+  <a href="#quickstart">Quickstart</a> &middot;
+  <a href="https://b3iq.org/platform/templates">All Templates</a>
+</p>
 
-<a href="https://b3iq.org/deploy?repo=https://github.com/b3-fun/b3-buyer-swarm">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/deploy-on-b3iq-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/deploy-on-b3iq-light.svg">
-    <img alt="Deploy on B3IQ" src="./assets/deploy-on-b3iq-dark.svg" height="38">
-  </picture>
-</a>
+100 live AI customers (`200 Mega` mode runs 201 VMs) across 10 market segments stress-test any startup URL or one-line pitch in ~11 seconds for under a cent. Watch the 10×10 stadium erupt live over SSE, edit the pitch to address the top objection, and measure real A/B conversion lift in one click.
+
+<p align="center">
+  <img src="./assets/preview.png" alt="Buyer Swarm on B3IQ — 100 live AI buyers across 10 market segments in 101 Firecracker microVMs" width="880" />
+</p>
+
+## Live Walkthrough
+
+<p align="center">
+  <img src="./assets/demo.gif" alt="Buyer Swarm animated walkthrough on buyer-swarm.b3iq.app" width="880" />
+</p>
+
+<p align="center"><em>101 Firecracker microVMs streaming live buyer verdicts and A/B pitch fix lift on buyer-swarm.b3iq.app.</em></p>
+
+## Architecture
+
+<p align="center">
+  <img src="./assets/architecture.png" alt="Buyer Swarm B3IQ architecture" width="880" />
+</p>
+
+<p align="center"><em>10×10 pipelined Firecracker COW waves keep peak active VMs ≤21 while evaluating 100–200 buyers with zero 429s.</em></p>
+
+## B3IQ vs. DIY Stack
+
+<p align="center">
+  <img src="./assets/stack-comparison.png" alt="B3IQ vs. DIY Stack — Buyer Swarm" width="880" />
+</p>
+
+<p align="center"><em>Live measured timings on [`buyer-swarm.b3iq.app`](https://buyer-swarm.b3iq.app) vs estimated stitched cloud baselines. Full benchmark suite and raw JSON in [b3-fun/b3-platform-benchmarks](https://github.com/b3-fun/b3-platform-benchmarks).</em></p>
+
+<details>
+<summary><strong>View measured swarm vs. legacy cloud breakdown</strong></summary>
 
 <br/>
 
-![Buyer Swarm on B3IQ — 100 live AI customers across 10 market segments in 101 Firecracker microVMs with 10-Segment PMF bars, Live Speed Race, and A/B pitch fix lift](./assets/preview.png)
+| Scale / Workload | B3IQ Unified (`1 b3iq.yaml`) | Legacy Cloud Est. (4 vendors · 4 keys) | Advantage |
+| :--- | :--- | :--- | :--- |
+| **100 Buyers (`101` VMs, default)** | **`~11.3 s` · `$0.0066`** (`0` errors) | ~6.5 min · ~$1.80 | **~34× faster · ~250× cheaper** |
+| **200 Buyers Mega (`201` VMs)** | **`~22 s` · `$0.0111`** (`201/201` cleaned) | ~13.0 min · ~$3.60 | **~35× faster · ~330× cheaper** |
+| **Live A/B Pitch Fix (`linear.app`)** | **`53% -> 75–84%` Would Buy** (`+22–31 pts`) | Separate eval stack | 1-click live lift |
 
-### Live Demo
-
-![Buyer Swarm live 100-buyer A/B pitch re-test — 101 Firecracker microVMs erupting across the 10×10 stadium and flipping buyers live](./assets/demo.gif)
-
----
-
-## How it works
-
-1. **Live site scrape + parallel seed boot:** For any startup URL (`linear.app`, `stripe.com`, `figma.com`, or any domain), B3IQ Vision (`POST /v1/vision/scrape`, `only_main_content: true`) extracts live positioning while 1 forkable Firecracker microVM (`512 MiB`, `1 vCPU`, `egress: deny`) boots in ~15 ms and loads the isolated ROI/price-elasticity script.
-2. **Pipelined 10-VM COW waves (50 / 100 / 200 Mega):** A 20-slot per-VM semaphore pipelines waves of `POST /v1/sandboxes/{id}/fork` (`count: 10`), spawning **101 real microVMs** for 100 buyers (or **201 microVMs** in 200 Mega mode) while strictly capping peak active VMs at ≤21 and destroying every child VM immediately in `finally`.
-3. **16-wide `b3os/default` streaming + 10-Segment PMF:** All 100 (or 200) buyer evaluations stream concurrently through a 16-wide semaphore (`max_tokens: 96`, `temperature: 0.55`, compact JSON) across 10 market segments (`Enterprise Execs`, `Finance & CFOs`, `Engineering`, `Security & IT`, `Startup Founders`, `Product & Design`, `Agencies`, `SMB Owners`, `Creators & Solo`, `Everyday Consumers`). Tiles light up live across the 10×10 stadium alongside real human quotes and a live 10-segment PMF bar chart.
-4. **One-click A/B pitch re-test:** Edit the pre-filled **Test a Fix** bar beneath the verdict strip and re-run all 50, 100, or 200 buyers to watch entire enterprise, finance, and agency rows flip from Pass/Maybe to Buy in real time.
-
----
-
-## B3IQ vs. Legacy Cloud Stack
-
-Measured live on `https://buyer-swarm.b3iq.app` (`mode: "live"`, zero 429s, zero buyer errors, `101/101` and `201/201` microVMs cleaned):
-
-| Scale / Dimension | B3IQ Unified (`1 b3iq.yaml`) | Legacy Cloud Stack (`AWS + E2B + OpenAI + Firecrawl`) |
-| :--- | :--- | :--- |
-| **100 Buyers (101 VMs, default)** | **~11 s · $0.007 (<1¢)** | ~6.5 min est (~34× slower) · ~$1.80 (~250× higher) |
-| **200 Buyers Mega (201 VMs)** | **~22 s · $0.011 (~1¢)** | ~13.0 min est (~35× slower) · ~$3.60 (~330× higher) |
-| **Live A/B Fix Lift (`linear.app`)** | **53% → 84% Would Buy (+31 pts, 31 flipped)** | Separate eval + orchestration stack |
-| **MicroVM Concurrency & Cleanup** | **10×10 COW waves · peak ≤21 active · 101/101 cleaned** | Sequential cold container boots |
-| **Network Isolation & Keys** | **`egress: deny` default · 1 platform · 0 external keys** | 4 vendors · 4 API keys |
-
----
+</details>
 
 ## Quickstart
 
 ```bash
-# Deploy directly on B3IQ (zero external API keys)
+# Deploy directly from GitHub on B3IQ (zero secrets required)
 npx b3iq deploy https://github.com/b3-fun/b3-buyer-swarm
 
-# Local verification (Node >= 22.18)
-npm install
-npx tsc --noEmit
-npm test
-
-# Offline local preview (simulated 50/100/200-VM waves + buyer verdicts)
+# Local tests & offline demo
+npm install && npx tsc --noEmit && npm test
 DEMO_MODE=1 npm start   # http://localhost:8000
 ```
 
-## API & Evals
+<details>
+<summary><strong>10 market segments, A/B re-test & API</strong></summary>
 
-- `GET /healthz`: readiness probe, SQLite status, active microVM count, supported scales (`50`, `100`, `200`), and inference cap.
-- `GET /api/presets`: startup URLs, pitch presets, 10 segments, 100 default personas, and scaled legacy baselines.
-- `POST /api/runs`: launch a 50, 100, or 200-buyer swarm (`input`, `buyer_count`, optional `price_usd`, `preset_id`).
-- `POST /api/runs/:id/retest`: run a live A/B pitch fix wave (`pitch_fix`) against a completed run and compute conversion lift.
-- `GET /api/runs/:id/events`: live SSE stream (`snapshot`, `scrape_done`, `parent_booted`, `wave_forked`, `buyer_done`, `fork_complete`, `synthesis_done`, `cleanup_done`, `run_complete`).
-- `GET /api/runs`, `GET /api/runs/:id`, `DELETE /api/runs/:id`: persisted SQLite run history.
-- `POST /api/eval`: CI eval endpoint wired to `evals/cases.jsonl` in `b3iq.yaml`.
+<br/>
 
-Apache-2.0 · Built on [B3IQ](https://b3iq.org)
+- **10 segments:** Enterprise Execs, Finance & CFOs, Engineering, Security & IT, Startup Founders, Product & Design, Agencies, SMB Owners, Creators & Solo, Everyday Consumers.
+- **Live A/B lift:** Edit the pre-filled pitch fix bar and re-run all 50, 100, or 200 buyers (`POST /api/runs/:id/retest`) — lifted `linear.app` from `53% -> 75–84%` Would Buy live.
+- **Endpoints:** `GET /healthz`, `GET /api/presets`, `POST /api/runs`, `POST /api/runs/:id/retest`, `GET /api/runs/:id/events` (SSE), `GET/DELETE /api/runs/:id`, `POST /api/eval`.
+- **Cleanup & CI evals:** Every child VM is destroyed inside `finally` (`101/101` & `201/201` cleaned); `b3iq.yaml` runs `evals/cases.jsonl`.
+
+</details>
+
+---
+
+Apache-2.0 · Built on [B3IQ](https://b3iq.org) · [Browse all templates](https://b3iq.org/platform/templates)
