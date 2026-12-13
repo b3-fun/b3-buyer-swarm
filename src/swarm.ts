@@ -1085,7 +1085,7 @@ export class BuyerSwarmEngine {
 
       // ── Stage 2 & 3 (Fully Pipelined Parallel Execution!) ──
       // Track 1: Pipelined 10-VM COW fork waves (max 2 concurrent = <=21 active VMs -> 101 or 201 VMs total!)
-      // Track 2: All 100 (or 200) real b3os/default buyer inferences through 16-wide semaphore concurrently!
+      // Track 2: All 100 (or 200) real b3iq/default buyer inferences through 16-wide semaphore concurrently!
       this.#db.updateRun(run.id, { status: "evaluating" });
       const pipelineStart = performance.now();
       const hasFixFlag = run.pitch_fix ? "1" : "0";
@@ -1246,7 +1246,7 @@ export class BuyerSwarmEngine {
         await Promise.all(wavePromises);
       })();
 
-      // Track 2: Concurrent 16-wide b3os/default inferences fused with each buyer's real Firecracker VM result!
+      // Track 2: Concurrent 16-wide b3iq/default inferences fused with each buyer's real Firecracker VM result!
       const scrapedContext = await distillPromise;
       let completedCount = 0;
 
