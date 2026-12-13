@@ -339,14 +339,15 @@ describe("loadConfig", () => {
   });
 });
 
-test("b3iq.yaml names the config's default model everywhere it names one", () => {
+test("b3iq.yaml declares, sets and grants the config's default model", () => {
   const manifest = fs.readFileSync(new URL("../b3iq.yaml", import.meta.url), "utf8");
   const model = loadConfig({}, []).model;
-  const declared = /^infer:\n\s+models:\n\s+-\s+id:\s*(\S+)/m.exec(manifest)?.[1];
+  // The top-level infer: block, up to the next top-level key; the app may declare more models than its default.
+  const infer = /^infer:\n((?:[ \t]+.*\n|\n)*)/m.exec(manifest)?.[1] ?? "";
+  const declared = [...infer.matchAll(/^\s+-\s+id:\s*(\S+)\s*$/gm)].map((m) => m[1]);
   const env = [...manifest.matchAll(/^\s+B3IQ_MODEL:\s*(\S+)\s*$/gm)].map((m) => m[1]);
   const grants = [...manifest.matchAll(/^\s+-\s+model\/(\S+)\s*$/gm)].map((m) => m[1]);
-  assert.equal(declared, model, "infer.models[0].id");
-  assert.ok(env.length > 0, "services[].env.B3IQ_MODEL");
-  assert.ok(grants.length > 0, "services[].uses model/...");
-  assert.deepEqual([...new Set([...env, ...grants])], [model]);
+  assert.ok(declared.includes(model), `infer.models ${JSON.stringify(declared)} lacks ${model}`);
+  assert.ok(env.includes(model), `services[].env.B3IQ_MODEL ${JSON.stringify(env)} lacks ${model}`);
+  assert.ok(grants.includes(model), `services[].uses model/... ${JSON.stringify(grants)} lacks ${model}`);
 });
