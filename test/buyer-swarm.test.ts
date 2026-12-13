@@ -328,3 +328,12 @@ describe("Pipelined 100-VM & 200-VM Firecracker Engine, SSE & HTTP API", () => {
     db.close();
   });
 });
+
+describe("loadConfig", () => {
+  test("model: b3iq/default by default, B3OS_MODEL as the fallback, B3IQ_MODEL wins", () => {
+    assert.equal(loadConfig({}, []).model, "b3iq/default");
+    assert.equal(loadConfig({ B3OS_MODEL: "b3os/legacy-model" }, []).model, "b3os/legacy-model");
+    assert.equal(loadConfig({ B3IQ_MODEL: "b3iq/qwen3.5-9b", B3OS_MODEL: "b3os/legacy-model" }, []).model, "b3iq/qwen3.5-9b");
+    assert.equal(loadConfig({ B3IQ_MODEL: "   ", B3OS_MODEL: "b3os/legacy-model" }, []).model, "b3os/legacy-model");
+  });
+});
