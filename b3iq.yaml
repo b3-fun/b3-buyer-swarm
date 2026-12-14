@@ -2,6 +2,7 @@ version: 1
 name: buyer-swarm
 description: 100 live AI customers (or 200 Mega mode) in 101–201 isolated Firecracker microVMs stress-test any startup URL or pitch in ~6 seconds with live A/B pitch re-testing on B3IQ.
 
+# CLI 0.3.4 checks grants against the node ID. The app requests the public alias below.
 infer:
   models:
     - id: b3os/default
@@ -26,7 +27,7 @@ services:
     command: [node, src/server.ts]
     env:
       DATA_DIR: /tmp/buyer-swarm-data
-      B3IQ_MODEL: b3os/default
+      B3IQ_MODEL: b3iq/default
       SANDBOX_VCPU: "1"
       SANDBOX_MEMORY_MIB: "512"
       INFER_CONCURRENCY: "16"

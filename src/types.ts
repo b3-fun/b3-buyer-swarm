@@ -154,6 +154,15 @@ export interface RunRecord {
   reference_price_usd: number;
   scraped_context: ScrapedSiteContext | null;
   model: string;
+  inference?: {
+    verified: boolean;
+    models: string[];
+    alias_fallbacks: number;
+    verdicts: number;
+    missing: number;
+    summary: "model" | "local" | "demo" | "none";
+    brief: "model" | "raw" | "unused" | "unavailable";
+  } | null;
   status: RunStatus;
   execution_mode: ExecutionMode;
   parent_sandbox_id: string | null;

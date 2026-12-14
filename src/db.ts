@@ -129,6 +129,7 @@ export class BuyerSwarmDB {
     `);
 
     // Forward-compatible column additions for existing local SQLite files
+    this.#ensureColumn("runs", "inference_json", "TEXT");
     this.#ensureColumn("runs", "buyer_count", "INTEGER NOT NULL DEFAULT 100");
     this.#ensureColumn("runs", "peak_concurrent_vms", "INTEGER NOT NULL DEFAULT 0");
     this.#ensureColumn("runs", "segment_stats_json", "TEXT NOT NULL DEFAULT '[]'");
@@ -351,6 +352,7 @@ export class BuyerSwarmDB {
     if (patch.top_dealbreaker !== undefined) setCol("top_dealbreaker", patch.top_dealbreaker);
     if (patch.recommended_fix !== undefined) setCol("recommended_fix", patch.recommended_fix);
     if (patch.ab_lift !== undefined) setCol("ab_lift_json", patch.ab_lift ? JSON.stringify(patch.ab_lift) : null);
+    if (patch.inference !== undefined) setCol("inference_json", JSON.stringify(patch.inference));
     if (patch.cost_usd !== undefined) setCol("cost_usd", patch.cost_usd);
     if (patch.prompt_tokens !== undefined) setCol("prompt_tokens", patch.prompt_tokens);
     if (patch.completion_tokens !== undefined) setCol("completion_tokens", patch.completion_tokens);
@@ -468,6 +470,7 @@ export class BuyerSwarmDB {
       reference_price_usd: Number(row.reference_price_usd ?? 29),
       scraped_context: safeJsonParse<ScrapedSiteContext | null>(row.scraped_context_json, null),
       model: String(row.model),
+      inference: safeJsonParse<RunRecord["inference"]>(row.inference_json, null),
       status: String(row.status) as RunStatus,
       execution_mode: String(row.execution_mode) as ExecutionMode,
       parent_sandbox_id: nullableStr(row.parent_sandbox_id),
