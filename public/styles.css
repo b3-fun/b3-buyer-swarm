@@ -1464,3 +1464,56 @@ dialog.inspector-dialog::backdrop {
   .infra-stats-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .brand-subtitle { display: none; }
 }
+
+/* Leave room for the completed-run status and multi-line pitch labels. */
+@media (max-width: 680px) {
+  .topbar-inner {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    gap: 6px;
+    height: auto;
+    padding: 8px 12px;
+  }
+  .b3-topbar-right { display: contents; }
+  .b3-topbar-right > .b3-vdiv { display: none; }
+  .b3-status-inline {
+    grid-area: 2 / 1 / 3 / -1;
+    height: auto;
+    line-height: 1.4;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .workspace { padding-inline: 10px; }
+  .pitch-row { grid-template-columns: 64px minmax(0, 1fr); }
+  .pitch-input-wrap, .launch-btn { grid-column: 1 / -1; }
+  .scale-seg > button { flex: 1; padding-inline: 4px; }
+  .preset-meta { flex-wrap: wrap; gap: 4px 12px; }
+  .meta-dot { display: none; }
+  .race-head, .race-row-top, .infra-summary, .infra-summary-left, .feed-head { flex-wrap: wrap; }
+  .race-name { white-space: normal; }
+  .stadium-head-left, .stadium-head-right { min-width: 0; width: 100%; }
+  #target-badge, #infra-pill {
+    max-width: 100%;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .infra-stat, .proof-scrape-text { overflow-wrap: anywhere; }
+  #filter-tabs { width: 100%; height: auto; flex-wrap: wrap; }
+  #filter-tabs > button { flex: 1; height: 30px; padding-inline: 5px; }
+  .stadium-row { grid-template-columns: minmax(0, 1fr); }
+  .stadium-row-label { flex-direction: row; gap: 6px; align-items: baseline; justify-content: flex-start; padding: 6px 0 2px; }
+  .stadium-cells[data-cols] { grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; }
+  .stadium-cells[data-cols] .buyer-tile {
+    flex-direction: column;
+    justify-content: center;
+    padding: 4px 2px;
+    gap: 3px;
+    height: 46px;
+    text-align: center;
+  }
+  .stadium-cells[data-cols] .tile-av { width: 20px; height: 20px; }
+  .tile-meta { flex: none; }
+  .tile-role { display: none; }
+  .stadium-cells[data-cols] .tile-wtp { font-size: 10.5px; }
+}
