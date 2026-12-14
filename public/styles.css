@@ -230,6 +230,19 @@
 .meta-dot { color: var(--app-ttext); }
 
 /* ── A/B Conversion Lift Banner ───────────────────────────────────────────── */
+.inference-notice {
+  padding: 10px 14px;
+  font-size: 13px;
+  line-height: 1.5;
+  background: var(--bs-maybe-bg);
+  overflow-wrap: anywhere;
+}
+
+.buyer-tile[data-status="error"] {
+  border-color: var(--bs-pass-ring);
+  background: var(--bs-pass-bg);
+}
+
 .ab-banner {
   display: flex;
   align-items: center;

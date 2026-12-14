@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { describe, test } from "node:test";
 import { createApp } from "../src/app.ts";
-import { B3IQError, estimateBuyerSwarmCostUsd, parseServerTiming } from "../src/b3iq.ts";
+import { B3IQError, HttpB3IQClient, estimateBuyerSwarmCostUsd, parseServerTiming } from "../src/b3iq.ts";
 import { loadConfig } from "../src/config.ts";
 import { BuyerSwarmDB } from "../src/db.ts";
 import { DemoB3IQClient } from "../src/demo.ts";
@@ -103,23 +103,21 @@ describe("Input classification, scraping & parser hygiene", () => {
     assert.ok(!/seamless/i.test(cleaned));
     assert.ok(cleaned.split(/\s+/).length <= 14);
 
-    const persona = BUYER_PERSONAS_100[0];
     const ok = parseBuyerJson(
       '{"v":"buy","w":79,"r":"Fast triage without Jira bloat.","b":["Clean GitHub sync","Fast UI","Clear tiers"],"d":"None","f":"Add SOC-2 link"}',
-      persona,
-      20,
     );
     assert.equal(ok.verdict, "buy");
     assert.equal(ok.wtp_usd, 79);
 
     const truncated = parseBuyerJson(
       '{"v":"pass","w":15,"r":"No SOC-2 proof means instant security veto.","d":"No SOC-2"',
-      persona,
-      49,
     );
     assert.equal(truncated.verdict, "pass");
     assert.equal(truncated.dealbreaker, "No SOC-2");
-    assert.equal(truncated.bullets.length, 3);
+    assert.deepEqual(truncated.bullets, []);
+    for (const bad of ["", '{"r":"reaction only"', '{"v":"yes"}', '{"v":"invalid","w":5,"r":"fine"}']) {
+      assert.throws(() => parseBuyerJson(bad), /Model response/);
+    }
   });
 
   test("parses Server-Timing and estimates 100-buyer cost under $0.02", () => {
@@ -350,4 +348,115 @@ test("b3iq.yaml declares, sets and grants the config's default model", () => {
   assert.ok(declared.includes(model), `infer.models ${JSON.stringify(declared)} lacks ${model}`);
   assert.ok(env.includes(model), `services[].env.B3IQ_MODEL ${JSON.stringify(env)} lacks ${model}`);
   assert.ok(grants.includes(model), `services[].uses model/... ${JSON.stringify(grants)} lacks ${model}`);
+});
+
+test("retry only the default model's precise unavailable code once, within the original deadline", async (t) => {
+  const client = new HttpB3IQClient(loadConfig({ B3IQ_API_URL: "https://test.invalid" }));
+  const chat = (model = "b3iq/default", signal?: AbortSignal) =>
+    client.chatCompletion({ model, messages: [{ role: "user", content: "hello" }], temperature: 0, signal });
+  const replies: Response[] = [];
+  const sent: RequestInit[] = [];
+  const models = () => sent.map((init) => JSON.parse(String(init.body)).model);
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    sent.push(init);
+    return replies.shift() ?? assert.fail("unexpected retry");
+  });
+  const ok = () => Response.json({ choices: [{ message: { content: "hello" } }] });
+  const unavailable = { code: "model_not_available" };
+  replies.push(ok());
+  assert.equal((await chat()).wire_model, "b3iq/default");
+  assert.deepEqual(models(), ["b3iq/default"]);
+
+  for (const body of [unavailable, { error: unavailable }]) {
+    sent.length = 0;
+    replies.push(Response.json(body, { status: 404 }), ok());
+    const result = await chat();
+    assert.equal(result.wire_model, "b3os/default");
+    assert.equal(result.model, "b3os/default");
+    assert.deepEqual(models(), ["b3iq/default", "b3os/default"]);
+    assert.ok(sent[0].signal);
+    assert.equal(sent[0].signal, sent[1].signal);
+    assert.deepEqual(sent[1].body, String(sent[0].body).replace("b3iq/default", "b3os/default"));
+  }
+
+  for (const [status, body, model] of [
+    [401, unavailable, "b3iq/default"],
+    [429, unavailable, "b3iq/default"],
+    [503, unavailable, "b3iq/default"],
+    [404, { type: "model_not_available" }, "b3iq/default"],
+    [404, { code: "unknown_route" }, "b3iq/default"],
+    [404, unavailable, "b3iq/custom"],
+    [404, unavailable, "b3os/default"],
+  ] as const) {
+    sent.length = 0;
+    replies.push(Response.json(body, { status }));
+    await assert.rejects(chat(model), { status });
+    assert.deepEqual(models(), [model]);
+  }
+  sent.length = 0;
+  replies.push(Response.json(unavailable, { status: 404 }), Response.json(unavailable, { status: 404 }));
+  await assert.rejects(chat(), { status: 404, code: "model_not_available" });
+  assert.deepEqual(models(), ["b3iq/default", "b3os/default"]);
+
+  sent.length = 0;
+  const controller = new AbortController();
+  replies.push(Response.json(unavailable, { status: 404 }));
+  const pending = chat("b3iq/default", controller.signal);
+  controller.abort();
+  await assert.rejects(pending, { name: "AbortError" });
+  assert.deepEqual(models(), ["b3iq/default"]);
+});
+
+test("verification survives replay, excludes missing votes and prevents partial comparisons", async () => {
+  for (const mode of ["direct", "compatibility", "demo", "partial", "outage", "summary", "scrape"] as const) {
+    const db = new BuyerSwarmDB(":memory:");
+    const config = loadConfig({ DEMO_MODE: mode === "demo" ? "1" : "0" });
+    const client = new DemoB3IQClient({ fast: true });
+    let calls = 0;
+    client.visionScrape = async () => { throw new Error("unavailable"); };
+    client.chatCompletion = async (params) => {
+      const summary = params.messages[1].content.includes("SYNTHESIS_TASK");
+      calls++;
+      if (mode === "outage" || (mode === "partial" && calls === 1) || (mode === "summary" && summary)) {
+        throw new B3IQError(404, "model_not_available", "Unknown model");
+      }
+      return {
+        content: summary
+          ? '{"top_hook":"Daily reports","top_dealbreaker":"No trial","recommended_fix":"Add a trial"}'
+          : mode === "partial" && calls === 2 ? "invalid result" : '{"v":"buy","w":8,"r":"I need this."}',
+        duration_ms: 1, model: "test-model",
+        wire_model: mode === "compatibility" ? "b3os/default" : params.model,
+        prompt_tokens: null, completion_tokens: null,
+      };
+    };
+    const engine = new BuyerSwarmEngine(config, db, client);
+    const app = createApp({ config, db, engine });
+    const { completion } = engine.launchRun({ input: mode === "scrape" ? "example.com" : "Weekly reports for small teams", buyer_count: 50 });
+    const done = await completion;
+    const { run } = await (await app.request(`/api/runs/${done.id}`)).json() as { run: typeof done };
+    const missing = mode === "outage" ? 50 : mode === "partial" ? 2 : 0;
+    assert.equal(run.status, mode === "outage" ? "failed" : "completed");
+    assert.equal(run.inference?.verified, mode === "direct" || mode === "compatibility");
+    assert.equal(run.inference?.alias_fallbacks, mode === "compatibility" ? 51 : 0);
+    assert.equal(run.inference?.missing, missing);
+    assert.equal(run.would_buy_count, 50 - missing);
+    assert.equal(run.would_buy_pct, missing === 50 ? 0 : 100);
+    assert.equal(run.buyers.filter((b) => b.status === "error" && !b.verdict && b.error_message).length, missing);
+    assert.equal(run.prompt_tokens + run.completion_tokens, 0);
+    assert.equal(run.sandboxes_cleaned, 51);
+    assert.equal(client.activeSandboxes.size, 0);
+    if (mode === "summary") assert.equal(run.inference?.summary, "local");
+    if (mode === "scrape") assert.equal(run.inference?.brief, "unavailable");
+    if (mode === "outage") {
+      assert.equal(run.top_hook, null);
+      assert.equal(calls, 50);
+    }
+    if (missing) {
+      const retest = await app.request(`/api/runs/${run.id}/retest`, {
+        method: "POST", body: JSON.stringify({ pitch_fix: "Add a trial" }),
+      });
+      assert.equal(retest.status, 409);
+    }
+    db.close();
+  }
 });

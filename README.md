@@ -94,6 +94,19 @@ DEMO_MODE=1 npm start   # http://localhost:8000
 
 </details>
 
+### Check live inference
+
+`/healthz` checks service readiness. To check a new run, use its saved result. This command exits nonzero for a simulation, missing votes, a local summary or a failed page lookup.
+
+```sh
+curl -fsS "$BASE_URL/api/runs/$RUN_ID" | jq -e '
+  .run | .status == "completed" and .demo_mode == false and .inference.verified == true'
+```
+
+Inspect `inference.models`, `verdicts`, `missing`, `brief` and `summary` for details. Buyers without a valid vote, price and reaction have status `error` and no vote. Percentages use only valid responses. Zero responses fail the run. Comparisons require two complete groups of the same size and mode. Older replays have no inference record.
+
+If an older node returns HTTP 404 with code `model_not_available` for `b3iq/default`, the client tries `b3os/default` once within the original timeout. No other error or model triggers this alias change. To verify direct support, also require `.inference.alias_fallbacks == 0`. This count tracks successful compatibility responses.
+
 ---
 
 Apache-2.0 · Built on [B3IQ](https://b3iq.org) · [Browse all templates](https://b3iq.org/platform/templates)

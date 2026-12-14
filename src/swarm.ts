@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import { B3IQError, estimateBuyerSwarmCostUsd } from "./b3iq.ts";
-import type { B3IQClient, ChatMessage, SandboxInfo } from "./b3iq.ts";
+import type { B3IQClient, ChatCompletionResult, ChatMessage, SandboxInfo } from "./b3iq.ts";
 import type { AppConfig } from "./config.ts";
 import type { BuyerSwarmDB } from "./db.ts";
 import {
@@ -300,9 +300,9 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
   const rMatch = /"(?:r|reaction)"\s*:\s*"([^"]+)"/i.exec(partial);
   const dMatch = /"(?:d|dealbreaker)"\s*:\s*"([^"]+)"/i.exec(partial);
   const fMatch = /"(?:f|suggested_fix|fix)"\s*:\s*"([^"]+)"/i.exec(partial);
-  if (vMatch || rMatch) {
+  if (vMatch) {
     return {
-      v: vMatch?.[1]?.toLowerCase() ?? "maybe",
+      v: vMatch[1].toLowerCase(),
       w: wMatch ? Number.parseFloat(wMatch[1]) : undefined,
       r: rMatch?.[1],
       d: dMatch?.[1],
@@ -312,42 +312,25 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
   return null;
 }
 
-export function parseBuyerJson(
-  raw: string,
-  persona: BuyerPersona,
-  referencePriceUsd: number,
-): ParsedBuyerEval {
+export function parseBuyerJson(raw: string): ParsedBuyerEval {
   const obj = extractJsonObject(raw);
   const rawVerdict = String(obj?.v ?? obj?.verdict ?? "").toLowerCase().trim();
-  let verdict: BuyerVerdict = "maybe";
+  let verdict: BuyerVerdict;
   if (rawVerdict === "buy" || rawVerdict === "yes" || rawVerdict === "would_buy") verdict = "buy";
   else if (rawVerdict === "pass" || rawVerdict === "no") verdict = "pass";
   else if (rawVerdict === "maybe" || rawVerdict === "hold") verdict = "maybe";
-  else {
-    verdict = referencePriceUsd <= persona.budget_monthly_usd * 0.65 ? "buy" : "maybe";
+  else throw new Error("Model response omitted a valid verdict");
+
+  const value = obj?.w ?? obj?.wtp_usd ?? obj?.wtp;
+  const amount = typeof value === "string" ? value.trim().replace(/^\$/, "") : value;
+  const price = typeof amount === "string" && /^\d+(?:\.\d+)?$/.test(amount) ? Number(amount) : amount;
+  if (typeof price !== "number" || !Number.isFinite(price) || price < 0) {
+    throw new Error("Model response omitted a valid price");
   }
-
-  const rawWtp = obj?.w ?? obj?.wtp_usd ?? obj?.wtp;
-  let wtpUsd =
-    typeof rawWtp === "number" && Number.isFinite(rawWtp)
-      ? Math.round(rawWtp)
-      : typeof rawWtp === "string" && /^[0-9]+/.test(rawWtp.replace(/^\$/, ""))
-        ? Math.round(Number.parseFloat(rawWtp.replace(/[^0-9.]/g, "")))
-        : Math.max(
-            5,
-            Math.round(persona.budget_monthly_usd * (verdict === "buy" ? 0.62 : verdict === "maybe" ? 0.38 : 0.16)),
-          );
-  wtpUsd = Math.max(0, Math.min(2500, wtpUsd));
-
-  const rawReaction = typeof obj?.r === "string" ? obj.r : typeof obj?.reaction === "string" ? obj.reaction : "";
-  const reaction =
-    rawReaction.trim().length >= 8
-      ? cleanHumanCopy(rawReaction, 15)
-      : verdict === "buy"
-        ? `Solves ${persona.priorities[0].toLowerCase()} cleanly; easy yes at $${wtpUsd}/mo.`
-        : verdict === "maybe"
-          ? `Promising pitch, but needs ${persona.priorities[0].toLowerCase()} before I pull the trigger.`
-          : `Hard pass until you fix ${persona.red_flags[0].toLowerCase()}.`;
+  const wtpUsd = Math.min(2500, Math.round(price));
+  const rawReaction = obj?.r ?? obj?.reaction;
+  const reaction = typeof rawReaction === "string" ? cleanHumanCopy(rawReaction, 15) : "";
+  if (!reaction) throw new Error("Model response omitted the buyer's reaction");
 
   const rawBullets = Array.isArray(obj?.b) ? obj.b : Array.isArray(obj?.bullets) ? obj.bullets : [];
   const bullets = rawBullets
@@ -355,34 +338,10 @@ export function parseBuyerJson(
     .slice(0, 3)
     .map((item) => cleanHumanCopy(item, 12));
 
-  while (bullets.length < 3) {
-    const fallbackIdx = bullets.length;
-    if (fallbackIdx === 0) bullets.push(`Evaluated against ${persona.priorities[0].toLowerCase()}.`);
-    else if (fallbackIdx === 1) bullets.push(`Target budget ceiling sits near $${persona.budget_monthly_usd}/mo.`);
-    else bullets.push(`Key risk watched: ${persona.red_flags[0].toLowerCase()}.`);
-  }
-
-  const rawDealbreaker =
-    typeof obj?.d === "string" ? obj.d : typeof obj?.dealbreaker === "string" ? obj.dealbreaker : "";
-  const dealbreaker =
-    rawDealbreaker.trim().length > 0
-      ? cleanHumanCopy(rawDealbreaker, 9)
-      : verdict === "buy"
-        ? "None"
-        : persona.red_flags[0];
-
-  const rawFix =
-    typeof obj?.f === "string"
-      ? obj.f
-      : typeof obj?.suggested_fix === "string"
-        ? obj.suggested_fix
-        : typeof obj?.fix === "string"
-          ? obj.fix
-          : "";
-  const suggested_fix =
-    rawFix.trim().length >= 5
-      ? cleanHumanCopy(rawFix, 14)
-      : `Add ${persona.priorities[0].toLowerCase()} and transparent starter pricing.`;
+  const rawDealbreaker = obj?.d ?? obj?.dealbreaker;
+  const dealbreaker = typeof rawDealbreaker === "string" ? cleanHumanCopy(rawDealbreaker, 9) : "";
+  const rawFix = obj?.f ?? obj?.suggested_fix ?? obj?.fix;
+  const suggested_fix = typeof rawFix === "string" ? cleanHumanCopy(rawFix, 14) : "";
 
   return {
     verdict,
@@ -574,8 +533,8 @@ function buildDeterministicSynthesis(
 
   const topHook =
     bestSeg && bestSeg.buy_pct >= 50
-      ? `${bestSeg.short_label} (${bestSeg.buy_pct}% buy) lead adoption for speed and workflow fit`
-      : buyBuyers[0]?.reaction || "Fast time-to-value and clear workflow fit for core teams";
+      ? `${bestSeg.short_label} had the highest purchase intent (${bestSeg.buy_pct}%).`
+      : buyBuyers[0]?.reaction || "No buyers indicated they would buy.";
 
   const dealbreakerCounts = new Map<string, number>();
   for (const b of skepticalBuyers) {
@@ -587,12 +546,12 @@ function buildDeterministicSynthesis(
   const topDealbreaker =
     [...dealbreakerCounts.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ||
     skepticalBuyers[0]?.dealbreaker ||
-    "Missing SOC-2 compliance proof, SAML SSO, and starter pricing";
+    "No common objection reported.";
 
   const fixCandidate = skepticalBuyers.find((b) => b.suggested_fix && b.suggested_fix.length > 8)?.suggested_fix;
   const recommendedFix = fixCandidate
     ? cleanHumanCopy(fixCandidate, 16)
-    : "Add SOC-2 Type II + SAML SSO, 14-day no-card trial, and free solo starter tier";
+    : "";
 
   return {
     top_hook: cleanHumanCopy(topHook, 14),
@@ -933,6 +892,17 @@ export class BuyerSwarmEngine {
     const buyerCount = run.buyer_count;
     const inferSemaphore = new AsyncSemaphore(this.#config.inferConcurrency);
 
+    const inference: NonNullable<RunRecord["inference"]> = {
+      verified: false, models: [], alias_fallbacks: 0, verdicts: 0, missing: 0,
+      summary: "none", brief: "unused",
+    };
+    let liveVerdicts = 0;
+    const recordCompletion = (result: ChatCompletionResult) => {
+      if (run.demo_mode || !result.wire_model) return;
+      if (!inference.models.includes(result.model)) inference.models.push(result.model);
+      if (result.wire_model !== run.model) inference.alias_fallbacks++;
+    };
+
     let parentSandboxId: string | null = null;
     let totalPromptTokens = 0;
     let totalCompletionTokens = 0;
@@ -987,6 +957,7 @@ export class BuyerSwarmEngine {
           this.#emit(run.id, "scrape_done", { scraped: ctx });
           return ctx;
         } catch {
+          inference.brief = "unavailable";
           const fallbackCtx: ScrapedSiteContext = {
             url: target.targetUrl,
             domain: target.domain || target.targetLabel,
@@ -1048,6 +1019,7 @@ export class BuyerSwarmEngine {
           return scrapedContextRaw;
         }
         try {
+          inference.brief = "raw";
           const briefRes = await this.#chatWithRetry(
             inferSemaphore,
             [
@@ -1065,10 +1037,12 @@ export class BuyerSwarmEngine {
             90,
             signal,
           );
-          totalPromptTokens += briefRes.prompt_tokens ?? 170;
-          totalCompletionTokens += briefRes.completion_tokens ?? 50;
+          recordCompletion(briefRes);
+          totalPromptTokens += briefRes.prompt_tokens ?? 0;
+          totalCompletionTokens += briefRes.completion_tokens ?? 0;
           const distilled = briefRes.content.replace(/\s+/g, " ").trim();
           if (distilled.length >= 24 && !distilled.startsWith("{")) {
+            if (briefRes.wire_model && !run.demo_mode) inference.brief = "model";
             const updated: ScrapedSiteContext = {
               ...scrapedContextRaw,
               summary: distilled.slice(0, 480),
@@ -1263,23 +1237,25 @@ export class BuyerSwarmEngine {
             pitchFix: run.pitch_fix,
             prevBuyer: prevByPersonaId.get(persona.id) ?? null,
           });
+          let completion: ChatCompletionResult | undefined;
           try {
-            const completion = await this.#chatWithRetry(inferSemaphore, messages, 0.55, 96, signal);
-            const parsed = parseBuyerJson(completion.content, persona, target.referencePriceUsd);
+            completion = await this.#chatWithRetry(inferSemaphore, messages, 0.55, 96, signal);
+            recordCompletion(completion);
+            const parsed = parseBuyerJson(completion.content);
+            if (!run.demo_mode && completion.wire_model) liveVerdicts++;
             return {
               parsed,
               inferMs: completion.duration_ms,
-              promptTokens: completion.prompt_tokens ?? 185,
-              completionTokens: completion.completion_tokens ?? 68,
+              promptTokens: completion.prompt_tokens ?? 0,
+              completionTokens: completion.completion_tokens ?? 0,
               error: null as string | null,
             };
           } catch (err) {
-            const parsed = parseBuyerJson("", persona, target.referencePriceUsd);
             return {
-              parsed,
+              parsed: null,
               inferMs: roundMs(performance.now() - buyerStart),
-              promptTokens: 0,
-              completionTokens: 0,
+              promptTokens: completion?.prompt_tokens ?? 0,
+              completionTokens: completion?.completion_tokens ?? 0,
               error: errorMessage(err),
             };
           }
@@ -1289,19 +1265,18 @@ export class BuyerSwarmEngine {
         totalPromptTokens += inferRes.promptTokens;
         totalCompletionTokens += inferRes.completionTokens;
 
-        const flippedDir = computeFlipDirection(buyer.prev_verdict, inferRes.parsed.verdict);
         const totalMs = roundMs(performance.now() - buyerStart);
         const finishedAt = new Date().toISOString();
 
         buyer.sandbox_id = vmRes.sandboxId;
-        buyer.status = "done";
-        buyer.verdict = inferRes.parsed.verdict;
-        buyer.flipped_direction = flippedDir;
-        buyer.wtp_usd = inferRes.parsed.wtp_usd;
-        buyer.reaction = inferRes.parsed.reaction;
-        buyer.bullets = inferRes.parsed.bullets;
-        buyer.dealbreaker = inferRes.parsed.dealbreaker;
-        buyer.suggested_fix = inferRes.parsed.suggested_fix;
+        buyer.status = inferRes.parsed ? "done" : "error";
+        buyer.verdict = inferRes.parsed?.verdict ?? null;
+        buyer.flipped_direction = computeFlipDirection(buyer.prev_verdict, buyer.verdict);
+        buyer.wtp_usd = inferRes.parsed?.wtp_usd ?? null;
+        buyer.reaction = inferRes.parsed?.reaction ?? null;
+        buyer.bullets = inferRes.parsed?.bullets ?? [];
+        buyer.dealbreaker = inferRes.parsed?.dealbreaker ?? null;
+        buyer.suggested_fix = inferRes.parsed?.suggested_fix ?? null;
         buyer.vm_metrics = vmRes.metrics;
         buyer.exec_ms = vmRes.execMs;
         buyer.infer_ms = inferRes.inferMs;
@@ -1313,7 +1288,7 @@ export class BuyerSwarmEngine {
 
         this.#db.updateBuyer(buyer.id, {
           sandbox_id: buyer.sandbox_id,
-          status: "done",
+          status: buyer.status,
           verdict: buyer.verdict,
           flipped_direction: buyer.flipped_direction,
           wtp_usd: buyer.wtp_usd,
@@ -1371,77 +1346,89 @@ export class BuyerSwarmEngine {
       });
 
       const synthStart = performance.now();
-      const segmentStats = computeSegmentStats(run.buyers);
+      const answered = run.buyers.filter((buyer) => buyer.status === "done");
+      inference.verdicts = answered.length;
+      inference.missing = buyerCount - answered.length;
+      const segmentStats = computeSegmentStats(answered);
       const wouldBuyCount = run.buyers.filter((b) => b.verdict === "buy").length;
       const maybeCount = run.buyers.filter((b) => b.verdict === "maybe").length;
       const passCount = run.buyers.filter((b) => b.verdict === "pass").length;
-      const wouldBuyPct = Math.round((wouldBuyCount / buyerCount) * 100);
+      const wouldBuyPct = Math.round((wouldBuyCount / Math.max(1, answered.length)) * 100);
 
       const wtpNums = run.buyers.map((b) => b.wtp_usd).filter((v): v is number => typeof v === "number" && v > 0);
       const avgWtpUsd = wtpNums.length > 0 ? Math.round(wtpNums.reduce((a, b) => a + b, 0) / wtpNums.length) : 0;
       const minWtpUsd = wtpNums.length > 0 ? Math.min(...wtpNums) : 0;
       const maxWtpUsd = wtpNums.length > 0 ? Math.max(...wtpNums) : 0;
 
-      const fallbackSynth = buildDeterministicSynthesis(run.buyers, segmentStats);
-      let topHook = fallbackSynth.top_hook;
-      let topDealbreaker = fallbackSynth.top_dealbreaker;
-      let recommendedFix = fallbackSynth.recommended_fix;
+      let topHook: string | null = null;
+      let topDealbreaker: string | null = null;
+      let recommendedFix: string | null = null;
+      if (answered.length) {
+        const fallback = buildDeterministicSynthesis(answered, segmentStats);
+        topHook = fallback.top_hook;
+        topDealbreaker = fallback.top_dealbreaker;
+        recommendedFix = fallback.recommended_fix || null;
+        inference.summary = "local";
+        try {
+          const segDigest = segmentStats
+            .map((s) => `${s.short_label}: ${s.buy_pct}% buy (${s.buy}/${s.total}, avg $${s.avg_wtp_usd})`)
+            .join(" | ");
+          const sampleObjections = answered
+            .filter((b) => b.verdict !== "buy" && b.dealbreaker && b.dealbreaker.toLowerCase() !== "none")
+            .slice(0, 14)
+            .map((b) => `${b.short_role}: ${b.dealbreaker} -> fix: ${b.suggested_fix}`)
+            .join("\n");
 
-      try {
-        const segDigest = segmentStats
-          .map((s) => `${s.short_label}: ${s.buy_pct}% buy (${s.buy}/${s.total}, avg $${s.avg_wtp_usd})`)
-          .join(" | ");
-        const sampleObjections = run.buyers
-          .filter((b) => b.verdict !== "buy" && b.dealbreaker && b.dealbreaker.toLowerCase() !== "none")
-          .slice(0, 14)
-          .map((b) => `${b.short_role}: ${b.dealbreaker} -> fix: ${b.suggested_fix}`)
-          .join("\n");
-
-        const synthRes = await this.#chatWithRetry(
-          inferSemaphore,
-          [
-            {
-              role: "system",
-              content:
-                "You summarize a large customer focus group for a founder. Return ONLY compact JSON with keys: top_hook (<=12 words, strongest reason buyers said yes), top_dealbreaker (<=12 words, #1 recurring objection), recommended_fix (<=16 words, concrete product/pricing fix to re-test). Plain English, zero clichés.",
-            },
-            {
-              role: "user",
-              content: [
-                "SYNTHESIS_TASK",
-                `TARGET: ${target.targetLabel} (${target.priceLabel}) · ${buyerCount} buyers`,
-                run.pitch_fix ? `FOUNDER_FIX: ${run.pitch_fix}` : "",
-                `OVERALL: ${wouldBuyPct}% Would Buy (${wouldBuyCount}Y/${maybeCount}M/${passCount}P), Avg WTP $${avgWtpUsd}/mo`,
-                `SEGMENTS: ${segDigest}`,
-                `TOP OBJECTIONS:\n${sampleObjections}`,
-              ]
-                .filter(Boolean)
-                .join("\n"),
-            },
-          ],
-          0.25,
-          105,
-          signal,
-        );
-        totalPromptTokens += synthRes.prompt_tokens ?? 240;
-        totalCompletionTokens += synthRes.completion_tokens ?? 55;
-        const parsedSynth = extractJsonObject(synthRes.content);
-        if (typeof parsedSynth?.top_hook === "string" && parsedSynth.top_hook.trim().length > 5) {
-          topHook = cleanHumanCopy(parsedSynth.top_hook, 14);
+          const synthRes = await this.#chatWithRetry(
+            inferSemaphore,
+            [
+              {
+                role: "system",
+                content:
+                  "You summarize a large customer focus group for a founder. Return ONLY compact JSON with keys: top_hook (<=12 words, strongest reason buyers said yes), top_dealbreaker (<=12 words, #1 recurring objection), recommended_fix (<=16 words, concrete product/pricing fix to re-test). Plain English, zero clichés.",
+              },
+              {
+                role: "user",
+                content: [
+                  "SYNTHESIS_TASK",
+                  `TARGET: ${target.targetLabel} (${target.priceLabel}) · ${answered.length} buyers`,
+                  run.pitch_fix ? `FOUNDER_FIX: ${run.pitch_fix}` : "",
+                  `OVERALL: ${wouldBuyPct}% Would Buy (${wouldBuyCount}Y/${maybeCount}M/${passCount}P), Avg WTP $${avgWtpUsd}/mo`,
+                  `SEGMENTS: ${segDigest}`,
+                  `TOP OBJECTIONS:\n${sampleObjections}`,
+                ]
+                  .filter(Boolean)
+                  .join("\n"),
+              },
+            ],
+            0.25,
+            105,
+            signal,
+          );
+          recordCompletion(synthRes);
+          totalPromptTokens += synthRes.prompt_tokens ?? 0;
+          totalCompletionTokens += synthRes.completion_tokens ?? 0;
+          const summary = extractJsonObject(synthRes.content);
+          if (typeof summary?.top_hook === "string" && summary.top_hook.trim().length > 5
+            && typeof summary.top_dealbreaker === "string" && summary.top_dealbreaker.trim().length > 5
+            && typeof summary.recommended_fix === "string" && summary.recommended_fix.trim().length > 8) {
+            topHook = cleanHumanCopy(summary.top_hook, 14);
+            topDealbreaker = cleanHumanCopy(summary.top_dealbreaker, 14);
+            recommendedFix = cleanHumanCopy(summary.recommended_fix, 18);
+            inference.summary = run.demo_mode ? "demo" : synthRes.wire_model ? "model" : "local";
+          }
+        } catch {
+          // Preserve the clearly labeled local summary of actual responses.
         }
-        if (typeof parsedSynth?.top_dealbreaker === "string" && parsedSynth.top_dealbreaker.trim().length > 5) {
-          topDealbreaker = cleanHumanCopy(parsedSynth.top_dealbreaker, 14);
-        }
-        if (typeof parsedSynth?.recommended_fix === "string" && parsedSynth.recommended_fix.trim().length > 8) {
-          recommendedFix = cleanHumanCopy(parsedSynth.recommended_fix, 18);
-        }
-      } catch {
-        // Fallback synthesis already populated
       }
+      inference.verified = liveVerdicts === buyerCount && inference.summary === "model"
+        && (inference.brief === "unused" || inference.brief === "model");
 
       const synthMs = roundMs(performance.now() - synthStart);
       const abLift: AbLiftSummary | null =
-        baselineRun && run.pitch_fix ? computeAbLift(baselineRun, run.buyers, run.pitch_fix) : null;
+        baselineRun && run.pitch_fix && !inference.missing && baselineRun.inference?.missing === 0
+          && baselineRun.buyer_count === buyerCount && baselineRun.demo_mode === run.demo_mode
+          ? computeAbLift(baselineRun, run.buyers, run.pitch_fix) : null;
 
       this.#emit(run.id, "synthesis_done", {
         would_buy_count: wouldBuyCount,
@@ -1486,7 +1473,9 @@ export class BuyerSwarmEngine {
 
       const finishedAt = new Date().toISOString();
       this.#db.updateRun(run.id, {
-        status: "completed",
+        status: answered.length ? "completed" : "failed",
+        error_message: answered.length ? null : "No buyer returned a usable verdict. Check model access and retry.",
+        inference,
         would_buy_count: wouldBuyCount,
         maybe_count: maybeCount,
         pass_count: passCount,
@@ -1519,7 +1508,11 @@ export class BuyerSwarmEngine {
       });
 
       const finalRun = this.#db.getRun(run.id) ?? run;
-      this.#emit(run.id, "run_complete", { run: finalRun });
+      if (finalRun.status === "failed") {
+        this.#emit(run.id, "run_error", { error: finalRun.error_message, run: finalRun });
+      } else {
+        this.#emit(run.id, "run_complete", { run: finalRun });
+      }
       return finalRun;
     } finally {
       // Bulletproof safety net: delete parent VM (if still alive) and any lingering active sandbox!

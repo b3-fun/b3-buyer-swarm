@@ -281,7 +281,7 @@ function setScale(scale) {
   const estSec = scale === 50 ? "~4s" : scale === 200 ? "~10s" : "~6s";
   const estCost = scale === 50 ? "~0.5¢" : scale === 200 ? "~1.6¢" : "<1¢";
   els.presetMeta.innerHTML = `
-    <span>${scale} real customers</span>
+    <span>${scale} AI buyer personas</span>
     <span class="meta-dot" aria-hidden="true">·</span>
     <span>${scale + 1} Firecracker VMs</span>
     <span class="meta-dot" aria-hidden="true">·</span>
@@ -289,7 +289,7 @@ function setScale(scale) {
   `;
   if (!state.activeRun || state.activeRun.status === "completed" || state.activeRun.status === "failed") {
     els.btnLaunchLabel.textContent = `Unleash ${scale} Buyers`;
-    els.brandSubtitle.textContent = `${scale} Live AI Customers in Isolated MicroVMs`;
+    els.brandSubtitle.textContent = `${scale} AI buyer personas`;
   }
 }
 
@@ -321,6 +321,16 @@ function renderSpeedRace(run, liveElapsedMs = null) {
   }
 
   const doneCount = run.buyers.filter((b) => b.status === "done").length;
+
+  if (run.status === "failed" || (run.status === "completed" && !run.inference?.verified)) {
+    els.raceMultiplier.textContent = run.demo_mode ? "Simulation" : "No comparison";
+    els.raceMultiplier.dataset.tone = "quiet";
+    els.raceB3Meta.textContent = `${doneCount}/${scale} verdicts`;
+    els.raceB3Bar.style.width = `${100 * doneCount / scale}%`;
+    els.raceLegacyMeta.textContent = "A verified run is required";
+    els.raceLegacyBar.style.width = "0%";
+    return;
+  }
 
   if (run.status === "completed") {
     const actualS = Math.max(0.5, (run.total_ms || 5500) / 1000);
@@ -407,6 +417,21 @@ function renderPmfBars(segStats) {
 }
 
 function renderSummary(run) {
+  const notice = document.getElementById("inference-notice");
+  const info = run?.inference;
+  const notes = [];
+  if (run?.demo_mode) notes.push("Offline demo · simulated results");
+  if (run?.status === "failed") notes.push(run.error_message || "Run failed");
+  else if (run?.status === "completed") {
+    if (!info) notes.push("This replay predates inference checks.");
+    if (info?.missing) notes.push(`Only ${info.verdicts} of ${run.buyer_count} buyers responded. Missing votes are excluded.`);
+    if (info?.summary === "local") notes.push("Summary calculated locally.");
+    if (info?.brief === "raw") notes.push("Used the original page text.");
+    if (info?.brief === "unavailable") notes.push("Page unavailable. Buyers saw only the URL.");
+    if (info?.alias_fallbacks) notes.push("Inference used the legacy model name.");
+  }
+  notice.textContent = notes.join(" ");
+  notice.hidden = !notes.length;
   if (!run) {
     els.gaugeArc.style.strokeDashoffset = String(GAUGE_CIRCUMFERENCE);
     els.kpiWouldBuy.textContent = "—";
@@ -496,9 +521,16 @@ function renderSummary(run) {
     els.kpiWtpDelta.hidden = true;
   }
 
-  const isDone = run.status === "completed";
+  const isDone = run.status === "completed" && info?.missing === 0;
   els.btnRetest.disabled = !isDone;
-  els.btnRetestLabel.textContent = isDone ? `Re-Test All ${run.buyer_count} Buyers` : `Running ${run.buyer_count} Buyers…`;
+  els.btnRetestLabel.textContent = isDone ? `Re-Test All ${run.buyer_count} Buyers`
+    : run.finished_at ? "Full run required" : `Running ${run.buyer_count} Buyers…`;
+  if (run.status === "failed") {
+    els.kpiWouldBuy.textContent = "—";
+    els.kpiSplit.textContent = "Run failed";
+    els.kpiTopHook.textContent = "Unavailable";
+    els.kpiDealbreaker.textContent = "Unavailable";
+  }
   if (isDone && run.recommended_fix && document.activeElement !== els.inputFix && !els.inputFix.dataset.userEdited) {
     els.inputFix.value = run.recommended_fix;
   }
@@ -609,7 +641,7 @@ function renderStadiumMatrix(run) {
         const isDone = b.status === "done" && b.verdict;
         const matched = tileMatchesFilter(b);
         const popped = state.poppedIndices.has(b.buyer_index);
-        const wtpText = isDone
+        const wtpText = b.status === "error" ? "N/A" : isDone
           ? b.verdict === "pass"
             ? "PASS"
             : `$${b.wtp_usd}`
@@ -631,7 +663,7 @@ function renderStadiumMatrix(run) {
             data-buyer-idx="${b.buyer_index}"
             data-status="${escapeHtml(b.status || "pending")}"
             ${isDone ? `data-verdict="${escapeHtml(b.verdict)}"` : ""}
-            aria-label="${escapeHtml(b.name)}, ${escapeHtml(b.role)}: ${escapeHtml(b.verdict || "pending")}"
+            aria-label="${escapeHtml(b.name)}, ${escapeHtml(b.role)}: ${escapeHtml(b.verdict || b.status || "pending")}"
           >
             <span class="tile-av">${buildGeometricAvatarSvg(b)}</span>
             <span class="tile-meta">
@@ -670,7 +702,7 @@ function renderQuoteFeed(run) {
   }
 
   if (pool.length === 0) {
-    els.quoteFeed.innerHTML = `<div class="b3-well" style="padding:20px 14px">Streaming live verdicts from ${run.buyer_count} isolated microVMs…</div>`;
+    els.quoteFeed.innerHTML = `<div class="b3-well" style="padding:20px 14px">${run.finished_at ? "No verdicts available." : "Waiting for buyer reactions…"}</div>`;
     return;
   }
 
@@ -758,7 +790,7 @@ function renderInfraProof(run) {
   els.infraPill.dataset.tone = run.status === "completed" ? "success" : "brand";
   els.infraMetricsInline.textContent = `${fmtSec(run.total_ms)} wall clock · ${waves}×10 COW waves (avg ${fmtMs(run.fork_ms)}) · ${fmtCost(run.cost_usd)} · ${(run.prompt_tokens + run.completion_tokens).toLocaleString()} tok`;
 
-  els.proofMode.textContent = `${run.execution_mode} (${run.buyer_count} buyers)`;
+  els.proofMode.textContent = [run.execution_mode, ...(run.inference?.models || [])].join(" · ");
   els.proofBoot.textContent = `${fmtMs(run.boot_ms)} + ${fmtMs(run.seed_ms)}`;
   els.proofFork.textContent = `${waves} waves · avg ${fmtMs(run.fork_ms)} · peak ${run.peak_concurrent_vms || 21} VMs`;
   els.proofCleanup.textContent = `${run.sandboxes_cleaned}/${run.sandboxes_total} (${fmtMs(run.cleanup_ms)})`;
@@ -808,14 +840,14 @@ function renderHeaderStatus(run) {
   }
 
   const waves = run.fork_batches?.length || Math.ceil(run.buyer_count / 10);
-  els.brandSubtitle.textContent = `${run.buyer_count} Live AI Customers in Isolated MicroVMs`;
+  els.brandSubtitle.textContent = `${run.buyer_count} AI buyer personas`;
   els.targetBadge.textContent = run.pitch_fix
     ? `${run.target_label} · A/B Fix`
     : `${run.target_label} · ${run.price_label}`;
   els.targetBadge.dataset.tone = run.pitch_fix ? "success" : "brand";
 
   if (run.status === "completed") {
-    els.runtimeStatus.dataset.tone = "live";
+    els.runtimeStatus.dataset.tone = run.inference?.verified ? "live" : "warning";
     els.runtimeLabel.textContent = `Done in ${fmtSec(run.total_ms)} · ${run.sandboxes_cleaned}/${run.sandboxes_total} VMs cleaned`;
     els.waveTelemetry.textContent = `${waves}×10 COW waves · avg ${fmtMs(run.fork_ms)} · peak ${run.peak_concurrent_vms || 21} VMs`;
     els.btnLaunch.disabled = false;
@@ -874,7 +906,7 @@ function showTileTooltip(tileEl, buyer) {
         : "PASS"
     : buyer.status === "evaluating"
       ? "Evaluating in microVM…"
-      : "Standby";
+      : buyer.status === "error" ? "No response" : "Standby";
 
   const flipNote =
     buyer.flipped_direction === "upgraded_to_buy"
@@ -923,9 +955,9 @@ function openBuyerInspector(buyerIndex) {
   els.dlgBuyerName.textContent = buyer.name;
   els.dlgBuyerRole.textContent = `${buyer.role} · ${buyer.context} · ${buyer.segment}`;
 
-  const verdict = buyer.verdict || "pending";
+  const verdict = buyer.verdict || buyer.status;
   els.dlgVerdictPill.textContent =
-    verdict === "buy" ? "Would Buy" : verdict === "maybe" ? "Maybe" : verdict === "pass" ? "Pass" : "Evaluating…";
+    verdict === "buy" ? "Would Buy" : verdict === "maybe" ? "Maybe" : verdict === "pass" ? "Pass" : verdict === "error" ? "No response" : "Evaluating…";
   els.dlgVerdictPill.dataset.tone =
     verdict === "buy" ? "success" : verdict === "maybe" ? "warning" : verdict === "pass" ? "error" : "brand";
 
@@ -938,8 +970,8 @@ function openBuyerInspector(buyerIndex) {
     els.dlgFlipPill.hidden = true;
   }
 
-  els.dlgReaction.textContent = buyer.reaction ? `“${buyer.reaction}”` : "Waiting for buyer reaction…";
-  const bullets = buyer.bullets?.length ? buyer.bullets : ["Evaluation in progress inside isolated microVM."];
+  els.dlgReaction.textContent = buyer.error_message || (buyer.reaction ? `“${buyer.reaction}”` : "Waiting for buyer reaction…");
+  const bullets = buyer.bullets || [];
   els.dlgBullets.innerHTML = bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join("");
   els.dlgDealbreaker.textContent = buyer.dealbreaker || "None";
   els.dlgFix.textContent = buyer.suggested_fix || "—";
@@ -1101,6 +1133,7 @@ function subscribeToRun(runId) {
     const data = JSON.parse(ev.data);
     closeSse();
     stopRaceLoop();
+    if (data.payload?.run) state.activeRun = data.payload.run;
     if (state.activeRun) {
       state.activeRun.status = "failed";
       state.activeRun.error_message = data.payload?.error || "Run failed";
@@ -1257,7 +1290,7 @@ function bindEvents() {
 
   els.retestForm.addEventListener("submit", (e) => {
     e.preventDefault();
-    if (!state.activeRun || state.activeRun.status !== "completed") return;
+    if (!state.activeRun || state.activeRun.status !== "completed" || els.btnRetest.disabled) return;
     const fix = els.inputFix.value.trim();
     if (fix.length < 4) { els.inputFix.focus(); return; }
     void launchRetestRun(state.activeRun.id, fix);

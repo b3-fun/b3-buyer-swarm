@@ -120,6 +120,9 @@ export function createApp({ config, db, engine }: AppDependencies): Hono {
     if (!parentRun) {
       return c.json({ error: "not_found", detail: "Baseline run not found" }, 404);
     }
+    if (parentRun.status === "completed" && (parentRun.inference?.missing !== 0 || parentRun.demo_mode !== config.demoMode)) {
+      return c.json({ error: "incomplete_baseline", detail: "Start a fresh run with all buyers before comparing." }, 409);
+    }
     if (parentRun.status !== "completed") {
       return c.json({ error: "run_not_ready", detail: "Wait for the baseline run to finish before re-testing" }, 409);
     }
