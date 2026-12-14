@@ -337,7 +337,7 @@ describe("loadConfig", () => {
   });
 });
 
-test("b3iq.yaml declares, sets and grants the config's default model", () => {
+test("b3iq.yaml grants the node ID and sets the public default", () => {
   const manifest = fs.readFileSync(new URL("../b3iq.yaml", import.meta.url), "utf8");
   const model = loadConfig({}, []).model;
   // The top-level infer: block, up to the next top-level key; the app may declare more models than its default.
@@ -345,9 +345,9 @@ test("b3iq.yaml declares, sets and grants the config's default model", () => {
   const declared = [...infer.matchAll(/^\s+-\s+id:\s*(\S+)\s*$/gm)].map((m) => m[1]);
   const env = [...manifest.matchAll(/^\s+B3IQ_MODEL:\s*(\S+)\s*$/gm)].map((m) => m[1]);
   const grants = [...manifest.matchAll(/^\s+-\s+model\/(\S+)\s*$/gm)].map((m) => m[1]);
-  assert.ok(declared.includes(model), `infer.models ${JSON.stringify(declared)} lacks ${model}`);
+  assert.ok(declared.includes("b3os/default"), "missing node model declaration");
   assert.ok(env.includes(model), `services[].env.B3IQ_MODEL ${JSON.stringify(env)} lacks ${model}`);
-  assert.ok(grants.includes(model), `services[].uses model/... ${JSON.stringify(grants)} lacks ${model}`);
+  assert.ok(grants.includes("b3os/default"), "missing node model grant");
 });
 
 test("retry only the default model's precise unavailable code once, within the original deadline", async (t) => {
