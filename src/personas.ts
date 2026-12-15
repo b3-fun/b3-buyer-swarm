@@ -3,7 +3,7 @@ import type { BuyerPersona, BuyerScale, BuyerSegment, PresetTarget } from "./typ
 export const DEFAULT_BUYER_COUNT: BuyerScale = 100;
 export const SUPPORTED_BUYER_SCALES: readonly BuyerScale[] = [50, 100, 200];
 export const FORK_WAVE_SIZE = 10;
-export const MAX_CONCURRENT_WAVES = 2; // <= 20 active child VMs + 1 parent = <= 21 concurrent VMs
+export const MAX_CONCURRENT_WAVES = 2; // <= 20 active child VMs + 1 parent = <= 21 concurrent VMs; fewer when the account has less room
 
 export const SEGMENT_ORDER: readonly BuyerSegment[] = [
   "Enterprise Execs",

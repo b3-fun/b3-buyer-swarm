@@ -67,7 +67,9 @@ function errorMessage(err: unknown): string {
 export class AsyncSemaphore {
   #permits: number;
   readonly #waiters: Array<() => void> = [];
-  readonly maxPermits: number;
+  maxPermits: number;
+  /** Permits still held that `shrinkTo` took away: their release frees nothing. */
+  #owed = 0;
 
   constructor(permits: number) {
     this.maxPermits = Math.max(1, Math.floor(permits));
@@ -76,6 +78,10 @@ export class AsyncSemaphore {
 
   get available(): number {
     return this.#permits;
+  }
+
+  get held(): number {
+    return this.maxPermits - this.#permits + this.#owed;
   }
 
   async acquire(signal?: AbortSignal): Promise<void> {
@@ -99,11 +105,34 @@ export class AsyncSemaphore {
     });
   }
 
+  /** Lowers the number of permits, now for the free ones and on release for the held ones. */
+  shrinkTo(permits: number): void {
+    const target = Math.max(1, Math.floor(permits));
+    if (target >= this.maxPermits) return;
+    const drop = this.maxPermits - target;
+    const free = Math.min(drop, this.#permits);
+    this.#permits -= free;
+    this.#owed += drop - free;
+    this.maxPermits = target;
+  }
+
   release(): void {
+    if (this.#owed > 0) {
+      this.#owed -= 1;
+      return;
+    }
     const next = this.#waiters.shift();
     if (next) next();
     else if (this.#permits < this.maxPermits) this.#permits += 1;
   }
+}
+
+/** How many more sandboxes the account may run, from a refused fork. Null when the refusal was about something else. */
+export function sandboxRoom(err: unknown): number | null {
+  if (!(err instanceof B3IQError) || err.status !== 429) return null;
+  const { id, limit, current } = err.limit ?? {};
+  if (id !== "sandboxes.concurrent" || typeof limit !== "number" || typeof current !== "number") return null;
+  return Math.max(0, limit - current);
 }
 
 export interface ClassifiedTarget {
@@ -833,6 +862,9 @@ export class BuyerSwarmEngine {
       };
     } catch (err) {
       if (err instanceof B3IQError && (err.status === 429 || err.status === 409 || err.status === 503)) {
+        // More than the account has room for: splitting would not fit either, so the caller makes the wave smaller.
+        const room = sandboxRoom(err);
+        if (room !== null && room < count && count > 1) throw err;
         if (count > 1) {
           const half = Math.ceil(count / 2);
           await new Promise((r) => setTimeout(r, 200 + depth * 150));
@@ -1058,12 +1090,11 @@ export class BuyerSwarmEngine {
       })();
 
       // ── Stage 2 & 3 (Fully Pipelined Parallel Execution!) ──
-      // Track 1: Pipelined 10-VM COW fork waves (max 2 concurrent = <=21 active VMs -> 101 or 201 VMs total!)
+      // Track 1: Pipelined COW fork waves (10 VMs each, 2 at once = <=21 active VMs -> 101 or 201 VMs total!)
       // Track 2: All 100 (or 200) real b3iq/default buyer inferences through 16-wide semaphore concurrently!
       this.#db.updateRun(run.id, { status: "evaluating" });
       const pipelineStart = performance.now();
       const hasFixFlag = run.pitch_fix ? "1" : "0";
-      const totalWaves = Math.ceil(buyerCount / FORK_WAVE_SIZE);
       const forkBatches: ForkBatchTelemetry[] = [];
 
       // Per-buyer VM completion resolvers so each buyer fuses VM + Inference immediately when BOTH land
@@ -1091,8 +1122,9 @@ export class BuyerSwarmEngine {
         for (const b of baselineRun.buyers) prevByPersonaId.set(b.persona_id, b);
       }
 
-      // Track 1: Pipelined 10-VM COW Waves bounded by an exact 20-slot per-VM semaphore
-      // (strictly <= 20 active child VMs + 1 parent = <= 21 peak concurrent VMs, well under org 40 cap!).
+      // Track 1: Pipelined COW waves bounded by an exact 20-slot per-VM semaphore
+      // (strictly <= 20 active child VMs + 1 parent = <= 21 peak concurrent VMs). An account may run fewer (new ones
+      // get 10 sandboxes at once): the first refused wave says how much room there is, and the waves shrink to fit it.
       // Acquiring slots under forkMutex prevents deadlock and eliminates straggler barriers between waves.
       const maxChildSlots = FORK_WAVE_SIZE * MAX_CONCURRENT_WAVES; // 20
       const childSlots = new AsyncSemaphore(maxChildSlots);
@@ -1102,25 +1134,45 @@ export class BuyerSwarmEngine {
       const vmPipelinePromise = (async () => {
         const wavePromises: Array<Promise<void>> = [];
 
-        for (let waveIdx = 0; waveIdx < totalWaves; waveIdx += 1) {
-          const startIdx = waveIdx * FORK_WAVE_SIZE;
-          const waveSize = Math.min(FORK_WAVE_SIZE, buyerCount - startIdx);
+        let maxWaveSize = FORK_WAVE_SIZE;
+        let forkedSoFar = 0;
+        for (let waveIdx = 0; forkedSoFar < buyerCount; waveIdx += 1) {
+          const startIdx = forkedSoFar;
+          let waveSize = Math.min(maxWaveSize, buyerCount - startIdx);
 
           // Acquire exact waveSize child slots & fork under forkMutex (zero parent lock contention, zero deadlock)
           let forked: ForkChunkOutcome;
           let acquiredSlots = 0;
           await forkMutex.acquire(signal);
           try {
-            for (let s = 0; s < waveSize; s += 1) {
-              await childSlots.acquire(signal);
-              acquiredSlots += 1;
+            for (;;) {
+              while (acquiredSlots < waveSize) {
+                await childSlots.acquire(signal);
+                acquiredSlots += 1;
+              }
+              try {
+                forked = await this.#forkChunkWithAdaptiveFallback(
+                  parentSandbox.id,
+                  waveSize,
+                  { ...metadataBase, role: "buyer", wave: String(waveIdx + 1) },
+                  signal,
+                );
+                break;
+              } catch (err) {
+                const room = sandboxRoom(err);
+                if (room === null || waveSize === 1) throw err;
+                // Children still running from earlier waves free their slots as they finish, so they count as room.
+                const running = childSlots.held - acquiredSlots;
+                const slots = Math.max(1, room + running);
+                maxWaveSize = Math.max(1, Math.min(waveSize - 1, Math.ceil(slots / 2)));
+                waveSize = Math.min(maxWaveSize, buyerCount - startIdx);
+                childSlots.shrinkTo(slots);
+                while (acquiredSlots > waveSize) {
+                  childSlots.release();
+                  acquiredSlots -= 1;
+                }
+              }
             }
-            forked = await this.#forkChunkWithAdaptiveFallback(
-              parentSandbox.id,
-              waveSize,
-              { ...metadataBase, role: "buyer", wave: String(waveIdx + 1) },
-              signal,
-            );
           } catch (err) {
             for (let s = 0; s < acquiredSlots; s += 1) childSlots.release();
             for (let offset = 0; offset < waveSize; offset += 1) {
@@ -1131,6 +1183,7 @@ export class BuyerSwarmEngine {
             forkMutex.release();
           }
 
+          forkedSoFar += waveSize;
           const waveSandboxes = forked.sandboxes;
           sandboxesSpawned += waveSandboxes.length;
           recordPeak();
@@ -1146,7 +1199,7 @@ export class BuyerSwarmEngine {
 
           this.#emit(run.id, "wave_forked", {
             wave: waveIdx + 1,
-            total_waves: totalWaves,
+            total_waves: waveIdx + Math.ceil((buyerCount - startIdx) / maxWaveSize),
             count: waveSandboxes.length,
             duration_ms: forked.duration_ms,
             spawned_so_far: sandboxesSpawned,

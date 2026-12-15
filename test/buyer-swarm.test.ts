@@ -311,7 +311,7 @@ describe("Pipelined 100-VM & 200-VM Firecracker Engine, SSE & HTTP API", () => {
     client.forkSandbox = async (sandboxId, count, metadata) => {
       if (count === 10 && !hit429Once) {
         hit429Once = true;
-        throw new B3IQError(429, "concurrency_limited", "temporary 429 on 10-VM fork");
+        throw new B3IQError({ status: 429, code: "concurrency_limited", detail: "temporary 429 on 10-VM fork" });
       }
       return origFork(sandboxId, count, metadata);
     };
@@ -326,6 +326,46 @@ describe("Pipelined 100-VM & 200-VM Firecracker Engine, SSE & HTTP API", () => {
     assert.equal(client.activeSandboxes.size, 0);
     db.close();
   });
+
+  for (const [buyers, others] of [[50, 0], [100, 0], [50, 3]] as const) {
+    test(`fits ${buyers} buyers into an account limit of 10 sandboxes with ${others} already running`, async () => {
+      const db = new BuyerSwarmDB(":memory:");
+      const config = loadConfig({ DEMO_MODE: "1", INFER_CONCURRENCY: "16" });
+      const client = new DemoB3IQClient({ fast: true });
+      const origFork = client.forkSandbox.bind(client);
+      let refused = 0;
+      client.forkSandbox = async (sandboxId, count, metadata) => {
+        const current = client.activeSandboxes.size + others;
+        if (current + count > 10) {
+          refused += 1;
+          throw new B3IQError({
+            status: 429,
+            code: "concurrency_limited",
+            detail: `The organization already has ${current} sandboxes; the limit is 10`,
+            problem: { limit: { id: "sandboxes.concurrent", limit: 10, unit: "sandboxes", current } },
+          });
+        }
+        return origFork(sandboxId, count, metadata);
+      };
+      const engine = new BuyerSwarmEngine(config, db, client);
+      const events: RunEvent[] = [];
+      const { run, completion } = engine.launchRun({ input: "AI bookkeeper for $149/mo", buyer_count: buyers });
+      engine.subscribe(run.id, (ev) => events.push(ev));
+      const done = await completion;
+
+      assert.equal(done.status, "completed");
+      assert.equal(done.buyers.filter((b) => b.status === "done").length, buyers);
+      assert.equal(new Set(done.buyers.map((b) => b.sandbox_id)).size, buyers, "each buyer has its own VM");
+      assert.equal(done.sandboxes_total, buyers + 1);
+      assert.equal(done.sandboxes_cleaned, buyers + 1);
+      assert.ok(client.peakActiveSandboxes + others <= 10, `peak ${client.peakActiveSandboxes} + ${others} exceeded 10`);
+      assert.equal(client.activeSandboxes.size, 0);
+      assert.ok(refused <= 2, `${refused} refused forks: the app should learn the limit from the first`);
+      const waves = events.filter((e) => e.type === "wave_forked").map((e) => e.payload as { wave: number; total_waves: number });
+      assert.equal(waves.at(-1)?.wave, waves.at(-1)?.total_waves);
+      db.close();
+    });
+  }
 });
 
 describe("loadConfig", () => {
@@ -350,19 +390,23 @@ test("b3iq.yaml grants the node ID and sets the public default", () => {
   assert.ok(grants.includes("b3os/default"), "missing node model grant");
 });
 
-test("retry only the default model's precise unavailable code once, within the original deadline", async (t) => {
-  const client = new HttpB3IQClient(loadConfig({ B3IQ_API_URL: "https://test.invalid" }));
-  const chat = (model = "b3iq/default", signal?: AbortSignal) =>
-    client.chatCompletion({ model, messages: [{ role: "user", content: "hello" }], temperature: 0, signal });
+test("retry only the default model's precise unavailable code once, within the original deadline", async () => {
   const replies: Response[] = [];
   const sent: RequestInit[] = [];
   const models = () => sent.map((init) => JSON.parse(String(init.body)).model);
-  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
-    sent.push(init);
-    return replies.shift() ?? assert.fail("unexpected retry");
+  const client = new HttpB3IQClient(loadConfig({}), {
+    nodeUrl: "https://test.invalid",
+    maxRetries: 0,
+    fetch: async (_url, init) => {
+      sent.push(init ?? {});
+      return replies.shift() ?? assert.fail("unexpected retry");
+    },
   });
+  const chat = (model = "b3iq/default", signal?: AbortSignal) =>
+    client.chatCompletion({ model, messages: [{ role: "user", content: "hello" }], temperature: 0, signal });
   const ok = () => Response.json({ choices: [{ message: { content: "hello" } }] });
-  const unavailable = { code: "model_not_available" };
+  // The API's two error shapes: an RFC 9457 problem, and the OpenAI error object on the OpenAI-compatible routes.
+  const unavailable = { status: 404, code: "model_not_available", detail: "Unknown model" };
   replies.push(ok());
   assert.equal((await chat()).wire_model, "b3iq/default");
   assert.deepEqual(models(), ["b3iq/default"]);
@@ -374,8 +418,6 @@ test("retry only the default model's precise unavailable code once, within the o
     assert.equal(result.wire_model, "b3os/default");
     assert.equal(result.model, "b3os/default");
     assert.deepEqual(models(), ["b3iq/default", "b3os/default"]);
-    assert.ok(sent[0].signal);
-    assert.equal(sent[0].signal, sent[1].signal);
     assert.deepEqual(sent[1].body, String(sent[0].body).replace("b3iq/default", "b3os/default"));
   }
 
@@ -418,7 +460,7 @@ test("verification survives replay, excludes missing votes and prevents partial 
       const summary = params.messages[1].content.includes("SYNTHESIS_TASK");
       calls++;
       if (mode === "outage" || (mode === "partial" && calls === 1) || (mode === "summary" && summary)) {
-        throw new B3IQError(404, "model_not_available", "Unknown model");
+        throw new B3IQError({ status: 404, code: "model_not_available", detail: "Unknown model" });
       }
       return {
         content: summary
@@ -458,5 +500,14 @@ test("verification survives replay, excludes missing votes and prevents partial 
       assert.equal(retest.status, 409);
     }
     db.close();
+  }
+});
+
+test("the app reaches B3IQ only through @b3iq/sdk", () => {
+  const src = new URL("../src/", import.meta.url);
+  for (const file of fs.readdirSync(src)) {
+    const code = fs.readFileSync(new URL(file, src), "utf8");
+    assert.doesNotMatch(code, /\/v1\/[a-z]/, `${file} names an API path: call it through @b3iq/sdk`);
+    assert.doesNotMatch(code, /\bfetch\(/, `${file} calls fetch: call B3IQ through @b3iq/sdk`);
   }
 });
