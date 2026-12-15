@@ -326,6 +326,46 @@ describe("Pipelined 100-VM & 200-VM Firecracker Engine, SSE & HTTP API", () => {
     assert.equal(client.activeSandboxes.size, 0);
     db.close();
   });
+
+  for (const [buyers, others] of [[50, 0], [100, 0], [50, 3]] as const) {
+    test(`fits ${buyers} buyers into an account limit of 10 sandboxes with ${others} already running`, async () => {
+      const db = new BuyerSwarmDB(":memory:");
+      const config = loadConfig({ DEMO_MODE: "1", INFER_CONCURRENCY: "16" });
+      const client = new DemoB3IQClient({ fast: true });
+      const origFork = client.forkSandbox.bind(client);
+      let refused = 0;
+      client.forkSandbox = async (sandboxId, count, metadata) => {
+        const current = client.activeSandboxes.size + others;
+        if (current + count > 10) {
+          refused += 1;
+          throw new B3IQError({
+            status: 429,
+            code: "concurrency_limited",
+            detail: `The organization already has ${current} sandboxes; the limit is 10`,
+            problem: { limit: { id: "sandboxes.concurrent", limit: 10, unit: "sandboxes", current } },
+          });
+        }
+        return origFork(sandboxId, count, metadata);
+      };
+      const engine = new BuyerSwarmEngine(config, db, client);
+      const events: RunEvent[] = [];
+      const { run, completion } = engine.launchRun({ input: "AI bookkeeper for $149/mo", buyer_count: buyers });
+      engine.subscribe(run.id, (ev) => events.push(ev));
+      const done = await completion;
+
+      assert.equal(done.status, "completed");
+      assert.equal(done.buyers.filter((b) => b.status === "done").length, buyers);
+      assert.equal(new Set(done.buyers.map((b) => b.sandbox_id)).size, buyers, "each buyer has its own VM");
+      assert.equal(done.sandboxes_total, buyers + 1);
+      assert.equal(done.sandboxes_cleaned, buyers + 1);
+      assert.ok(client.peakActiveSandboxes + others <= 10, `peak ${client.peakActiveSandboxes} + ${others} exceeded 10`);
+      assert.equal(client.activeSandboxes.size, 0);
+      assert.ok(refused <= 2, `${refused} refused forks: the app should learn the limit from the first`);
+      const waves = events.filter((e) => e.type === "wave_forked").map((e) => e.payload as { wave: number; total_waves: number });
+      assert.equal(waves.at(-1)?.wave, waves.at(-1)?.total_waves);
+      db.close();
+    });
+  }
 });
 
 describe("loadConfig", () => {

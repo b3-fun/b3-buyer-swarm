@@ -359,7 +359,7 @@ function renderSpeedRace(run, liveElapsedMs = null) {
   els.raceMultiplier.dataset.tone = "brand";
   els.raceB3Meta.textContent =
     doneCount === 0
-      ? `Spawning ${scale + 1} microVMs in 10-VM waves…`
+      ? `Spawning ${scale + 1} microVMs in waves…`
       : `Live ${doneCount}/${scale} buyers · ${state.liveSpawned || scale + 1} VMs`;
   els.raceB3Bar.style.width = `${b3Pct.toFixed(1)}%`;
   els.raceB3Bar.dataset.done = "false";
@@ -788,7 +788,7 @@ function renderInfraProof(run) {
   const waves = run.fork_batches?.length || Math.ceil(run.buyer_count / 10);
   els.infraPill.textContent = `${run.sandboxes_total} Firecracker VMs · peak ${run.peak_concurrent_vms || 21} active · ${run.sandboxes_cleaned}/${run.sandboxes_total} cleaned`;
   els.infraPill.dataset.tone = run.status === "completed" ? "success" : "brand";
-  els.infraMetricsInline.textContent = `${fmtSec(run.total_ms)} wall clock · ${waves}×10 COW waves (avg ${fmtMs(run.fork_ms)}) · ${fmtCost(run.cost_usd)} · ${(run.prompt_tokens + run.completion_tokens).toLocaleString()} tok`;
+  els.infraMetricsInline.textContent = `${fmtSec(run.total_ms)} wall clock · ${waves} COW waves (avg ${fmtMs(run.fork_ms)}) · ${fmtCost(run.cost_usd)} · ${(run.prompt_tokens + run.completion_tokens).toLocaleString()} tok`;
 
   els.proofMode.textContent = [run.execution_mode, ...(run.inference?.models || [])].join(" · ");
   els.proofBoot.textContent = `${fmtMs(run.boot_ms)} + ${fmtMs(run.seed_ms)}`;
@@ -835,7 +835,7 @@ function renderHeaderStatus(run) {
     els.runtimeLabel.textContent = `Ready · ${state.selectedScale} buyers`;
     els.targetBadge.textContent = "Pick a startup or paste a pitch";
     els.targetBadge.dataset.tone = "quiet";
-    els.waveTelemetry.textContent = `${Math.ceil(state.selectedScale / 10)}×10 COW waves · ${state.selectedScale + 1} VMs`;
+    els.waveTelemetry.textContent = `${state.selectedScale + 1} VMs in COW waves`;
     return;
   }
 
@@ -849,7 +849,7 @@ function renderHeaderStatus(run) {
   if (run.status === "completed") {
     els.runtimeStatus.dataset.tone = run.inference?.verified ? "live" : "warning";
     els.runtimeLabel.textContent = `Done in ${fmtSec(run.total_ms)} · ${run.sandboxes_cleaned}/${run.sandboxes_total} VMs cleaned`;
-    els.waveTelemetry.textContent = `${waves}×10 COW waves · avg ${fmtMs(run.fork_ms)} · peak ${run.peak_concurrent_vms || 21} VMs`;
+    els.waveTelemetry.textContent = `${waves} COW waves · avg ${fmtMs(run.fork_ms)} · peak ${run.peak_concurrent_vms || 21} VMs`;
     els.btnLaunch.disabled = false;
     els.btnLaunchLabel.textContent = `Unleash ${state.selectedScale} Buyers`;
   } else if (run.status === "failed") {
@@ -861,7 +861,7 @@ function renderHeaderStatus(run) {
     const done = run.buyers.filter((b) => b.status === "done").length;
     els.runtimeStatus.dataset.tone = "warning";
     els.runtimeLabel.textContent = `${state.liveSpawned || 1}/${run.buyer_count + 1} VMs · ${done}/${run.buyer_count} buyers`;
-    els.waveTelemetry.textContent = `Pipelining ${waves}×10 waves · peak ${state.livePeakVms || 21} active`;
+    els.waveTelemetry.textContent = `Forking in waves · peak ${state.livePeakVms || 1} active`;
     els.btnLaunch.disabled = true;
     els.btnLaunchLabel.textContent = `Live (${done}/${run.buyer_count})…`;
     els.btnRetest.disabled = true;

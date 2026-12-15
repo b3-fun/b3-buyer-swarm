@@ -48,7 +48,7 @@
   <img src="./assets/architecture.png" alt="Buyer Swarm B3IQ architecture" width="880" />
 </p>
 
-<p align="center"><em>10×10 pipelined Firecracker COW waves keep peak active VMs ≤21 while evaluating 100–200 buyers with zero 429s.</em></p>
+<p align="center"><em>Pipelined Firecracker COW waves keep at most 21 VMs active while evaluating 100–200 buyers. On an account that may run fewer at once (new ones get 10), the waves shrink to fit, and a run takes longer.</em></p>
 
 ## B3IQ vs. DIY Stack
 
